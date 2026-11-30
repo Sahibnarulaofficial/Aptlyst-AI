@@ -53,7 +53,8 @@ from app.services.billing.accounting import (
     settle_reservation,
 )
 from app.services.billing.pricing import (
-    MOCK_GPT_4O_MINI_PRICING,
+    DEV_MOCK_PRICING_VERSION,
+    GROQ_PRICING_VERSION,
     ModelPricing,
     calculate_turn_cost,
     get_model_pricing,
@@ -66,7 +67,13 @@ from app.services.llm.base import (
     LLMResponse,
     LLMTimeoutError,
 )
-from app.services.llm.context import build_conversation_context
+from app.services.llm.context import (
+    PROVIDER_OVERHEAD_SAFETY_MARGIN_TOKENS,
+    ContextBudgetExceededError,
+    apply_input_token_budget,
+    build_conversation_context,
+    validate_minimum_input_budget,
+)
 from app.services.llm.service import get_llm_provider
 
 logger = logging.getLogger(__name__)
@@ -89,6 +96,7 @@ class OrchestratorErrorCode(str, enum.Enum):
     SETTLEMENT_FAILED = "SETTLEMENT_FAILED"
     INTERNAL_ERROR = "INTERNAL_ERROR"
     INVALID_OWNERSHIP = "INVALID_OWNERSHIP"
+    CONTEXT_BUDGET_EXCEEDED = "CONTEXT_BUDGET_EXCEEDED"
     SUBSCRIPTION_INACTIVE = "SUBSCRIPTION_INACTIVE"
     GRACE_PERIOD_EXPIRED = "GRACE_PERIOD_EXPIRED"
     SUBSCRIPTION_NOT_FOUND = "SUBSCRIPTION_NOT_FOUND"
@@ -177,9 +185,47 @@ async def orchestrate_assistant_reply(
         resolved_pricing = pricing
     else:
         try:
-            resolved_pricing = get_model_pricing(settings.llm_model)
-        except Exception:
-            resolved_pricing = MOCK_GPT_4O_MINI_PRICING
+            pricing_version = (
+                GROQ_PRICING_VERSION
+                if settings.llm_provider.strip().lower() == "groq"
+                else DEV_MOCK_PRICING_VERSION
+            )
+            resolved_pricing = get_model_pricing(settings.llm_model, pricing_version)
+        except Exception as exc:
+            logger.error(
+                "Pricing configuration not found for model '%s': %s. "
+                "Register a ModelPricing entry in pricing.py.",
+                settings.llm_model,
+                exc,
+            )
+            return OrchestrationResult(
+                status=GenerationStatus.failed,
+                error_code=OrchestratorErrorCode.PRE_DISPATCH_FAILURE,
+                error_message=(
+                    f"Model pricing not configured for '{settings.llm_model}'. "
+                    "Contact support if this error persists."
+                ),
+            )
+
+    # 3.5. Pre-Reservation Input Budget Check (never silently truncate current visitor message)
+    if isinstance(visitor_message.content, str):
+        sys_instructions = chatbot.instructions if isinstance(chatbot.instructions, str) else None
+        try:
+            validate_minimum_input_budget(
+                system_prompt=sys_instructions,
+                current_message_content=visitor_message.content,
+                max_input_tokens=resolved_pricing.max_input_tokens,
+                safety_margin_tokens=PROVIDER_OVERHEAD_SAFETY_MARGIN_TOKENS,
+            )
+        except ContextBudgetExceededError:
+            logger.warning(
+                "Visitor message rejected pre-dispatch: exceeds safe input context budget"
+            )
+            return OrchestrationResult(
+                status=GenerationStatus.failed,
+                error_code=OrchestratorErrorCode.CONTEXT_BUDGET_EXCEEDED,
+                error_message="Request exceeds the supported context size.",
+            )
 
     # 4. Resolve Active Billing Period for Tenant
     stmt_bp = select(OrganizationBillingPeriod).where(
@@ -435,12 +481,18 @@ async def orchestrate_assistant_reply(
     # -------------------------------------------------------------------------
 
     try:
-        context_messages = await build_conversation_context(
+        raw_context_messages = await build_conversation_context(
             db=db,
             chatbot=chatbot,
             conversation_id=conversation_id,
             current_message=visitor_message,
             max_context_messages=settings.llm_max_context_messages,
+        )
+        context_messages, bounded_system_prompt = apply_input_token_budget(
+            messages=raw_context_messages,
+            system_prompt=chatbot.instructions,
+            max_input_tokens=resolved_pricing.max_input_tokens,
+            safety_margin_tokens=PROVIDER_OVERHEAD_SAFETY_MARGIN_TOKENS,
         )
     except Exception as exc:
         logger.error("Pre-dispatch context building error: %s", exc)
@@ -512,9 +564,9 @@ async def orchestrate_assistant_reply(
     try:
         llm_response = await active_provider.generate_reply(
             messages=context_messages,
-            system_prompt=chatbot.instructions,
+            system_prompt=bounded_system_prompt,
             temperature=settings.llm_temperature,
-            max_tokens=settings.llm_max_output_tokens,
+            max_tokens=min(settings.llm_max_output_tokens, resolved_pricing.max_output_tokens),
             timeout_seconds=settings.llm_timeout_seconds,
         )
     except Exception as exc:

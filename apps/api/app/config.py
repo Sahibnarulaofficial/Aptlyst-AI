@@ -298,6 +298,10 @@ class Settings(BaseSettings):
                     "It is prohibited in production environments."
                 )
 
+        # Groq provider validation (API role only).
+        if self.llm_provider.strip().lower() == "groq":
+            self._validate_groq_configuration()
+
         if self.stripe_enabled:
             self.validate_stripe_configuration()
 
@@ -307,6 +311,34 @@ class Settings(BaseSettings):
                 require_api_credentials=True,
                 require_plan=True,
             )
+
+    def _validate_groq_configuration(self) -> None:
+        """Validate that Groq provider is correctly configured (fail-closed).
+
+        Called by validate_api_configuration only when llm_provider == 'groq'.
+        Worker roles (webhook_worker, recovery_worker, migration) are exempt.
+        """
+        api_key = self.groq_api_key.get_secret_value().strip()
+        if not api_key:
+            raise ValueError(
+                "GROQ_API_KEY must be configured when LLM_PROVIDER is set to 'groq'. "
+                "Set a non-empty GROQ_API_KEY environment variable for the API process."
+            )
+        # Verify that pricing is registered for the selected model so the
+        # orchestrator cannot fall through to the mock-pricing fallback at runtime.
+        from app.services.billing.pricing import (  # noqa: PLC0415 (local import to avoid circular)
+            GROQ_PRICING_VERSION,
+            ModelPricingNotFoundError,
+            get_model_pricing,
+        )
+        try:
+            get_model_pricing(self.llm_model, GROQ_PRICING_VERSION)
+        except (ModelPricingNotFoundError, ValueError) as exc:
+            raise ValueError(
+                f"No pricing is registered for Groq model '{self.llm_model}' "
+                f"(pricing_version='{GROQ_PRICING_VERSION}'). "
+                "Register a ModelPricing entry in pricing.py before enabling the Groq provider."
+            ) from exc
 
     def validate_webhook_worker_configuration(self) -> None:
         """Validate configuration required by the Razorpay webhook worker process.
@@ -648,7 +680,7 @@ class Settings(BaseSettings):
                     pass
         return networks
 
-    # AI Generation Foundation (Milestone 3 - Phase 1)
+    # AI Generation Foundation (Milestone 3 - Stage 3B.1)
     llm_provider: str = "disabled"  # "disabled" by default; set to "mock" for local dev/testing
     llm_model: str = "mock-gpt-4o-mini"
     llm_timeout_seconds: float = 10.0
@@ -657,16 +689,21 @@ class Settings(BaseSettings):
     llm_max_context_messages: int = 10
     llm_allow_mock_in_production: bool = False
 
+    # Groq provider credentials (Stage 3B.1).
+    # Required only when llm_provider == "groq" and process_role == "api".
+    # Worker roles (webhook_worker, recovery_worker, migration) do NOT require this.
+    groq_api_key: SecretStr = Field(default=SecretStr(""))
+
     @field_validator("llm_provider")
     @classmethod
     def validate_llm_provider(cls, v: str) -> str:
-        """Validate that llm_provider is one of the supported Phase 1 options."""
+        """Validate that llm_provider is one of the supported provider options."""
         if isinstance(v, str):
             normalized = v.strip().lower()
-            if normalized not in ("disabled", "mock"):
+            if normalized not in ("disabled", "mock", "groq"):
                 raise ValueError(
                     f"Unsupported LLM provider '{v}'. "
-                    "Phase 1 accepts only 'disabled' or 'mock'."
+                    "Accepted values: 'disabled', 'mock', 'groq'."
                 )
             return normalized
         raise ValueError("llm_provider must be a string")

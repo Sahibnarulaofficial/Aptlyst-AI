@@ -374,8 +374,56 @@ MOCK_GPT_4O_MINI_PRICING = ModelPricing(
     max_output_tokens=1_000,
 )
 
+# =============================================================================
+# Groq — openai/gpt-oss-120b Pricing Catalog
+# =============================================================================
+# Pricing verified from Groq's official documentation on 2026-11-28:
+#   https://console.groq.com/docs/model/openai/gpt-oss-120b
+#
+# Official per-million-token prices (USD):
+#   Input (uncached): $0.15 → 150,000 microdollars per 1M tokens
+#   Input (cached):   $0.075 → 75,000 microdollars per 1M tokens (Stage 3B.2)
+#   Output:           $0.60 → 600,000 microdollars per 1M tokens
+#
+# IMPORTANT — Cached-token accounting limitation:
+#   ModelPricing supports a single input rate. Groq may report cached and
+#   uncached prompt tokens separately in the usage response. The existing
+#   ModelPricing / LLMUsage / accounting architecture cannot safely represent
+#   a split rate without schema changes (Stage 3B.2 dependency).
+#   This entry uses the UNCACHED input rate ($0.15/M) for all prompt tokens,
+#   which is CONSERVATIVE (may over-charge cached traffic, never under-charges).
+#   See Stage 3B.2 for the split-rate accounting dependency.
+#
+# Token ceilings:
+#   Context window:   131,072 tokens
+#   Max completion:    65,536 tokens
+#
+#   max_input_tokens: Conservative reservation ceiling.
+#     System prompt (~5,000 chars ≈ 1,250 tokens) +
+#     10 messages × ~2,000 chars ÷ 4 ≈ 5,000 tokens + headroom = 8,000 tokens.
+#     Real context window is 131,072 but we reserve against a bounded turn budget.
+#   max_output_tokens: Matches the application-level llm_max_output_tokens default
+#     (1,000 tokens) with headroom, capped at the model's 65,536 hard limit.
+#     Reservation uses 1,500 tokens (50 % headroom over the 1,000-token default).
+# =============================================================================
+GROQ_PRICING_VERSION: str = "groq-2026-11"
+
+GROQ_GPT_OSS_120B_PRICING = ModelPricing(
+    model_name="openai/gpt-oss-120b",
+    pricing_version=GROQ_PRICING_VERSION,
+    # $0.15 / 1M tokens → 150,000 microdollars / 1M tokens (uncached rate)
+    input_rate_micros_per_million=150_000,
+    # $0.60 / 1M tokens → 600,000 microdollars / 1M tokens
+    output_rate_micros_per_million=600_000,
+    # Conservative reservation ceiling per turn (see note above)
+    max_input_tokens=8_000,
+    # 50% headroom over the 1,000-token application default
+    max_output_tokens=1_500,
+)
+
 _PRICING_CATALOG: dict[tuple[str, str], ModelPricing] = {
     ("mock-gpt-4o-mini", DEV_MOCK_PRICING_VERSION): MOCK_GPT_4O_MINI_PRICING,
+    ("openai/gpt-oss-120b", GROQ_PRICING_VERSION): GROQ_GPT_OSS_120B_PRICING,
 }
 
 

@@ -482,6 +482,7 @@ jobs:
             tests/test_razorpay_checkout_recovery_worker_stage2d.py \
             tests/test_checkout_recovery_schema_stage2c.py \
             tests/test_phase2b_stage1_models.py \
+            tests/test_groq_provider.py \
             --junitxml=test-results-models.xml
 
       - name: Enforce zero skipped tests in focused regression JUnit report
@@ -492,7 +493,7 @@ jobs:
 
           tests, skipped, failures, errors = assert_junit_zero_skips(
               "test-results-models.xml",
-              expected_exact_tests=1198,
+              expected_exact_tests=1285,
               max_age_seconds=1800,
               require_testcase_elements=True,
           )

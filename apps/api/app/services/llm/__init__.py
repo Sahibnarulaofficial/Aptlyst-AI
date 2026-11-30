@@ -11,6 +11,7 @@ from app.services.llm.base import (
     LLMUsage,
 )
 from app.services.llm.context import build_conversation_context
+from app.services.llm.groq import GroqProvider
 from app.services.llm.mock import MockLLMProvider
 from app.services.llm.orchestrator import (
     OrchestrationResult,
@@ -26,6 +27,7 @@ from app.services.llm.service import (
 
 __all__ = [
     "BaseLLMProvider",
+    "GroqProvider",
     "LLMConfigurationError",
     "LLMError",
     "LLMMessage",
