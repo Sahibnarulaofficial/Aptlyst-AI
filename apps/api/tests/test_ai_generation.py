@@ -208,7 +208,7 @@ def test_settings_rejects_unsupported_llm_providers(invalid_provider: str) -> No
     with pytest.raises(ValueError) as exc_info:
         Settings(llm_provider=invalid_provider)
     assert "Unsupported LLM provider" in str(exc_info.value)
-    assert "Phase 1 accepts only 'disabled' or 'mock'" in str(exc_info.value)
+    assert "Accepted values: 'disabled', 'mock', 'groq'." in str(exc_info.value)
 
 
 def test_production_settings_validation_blocks_mock_with_whitespace() -> None:

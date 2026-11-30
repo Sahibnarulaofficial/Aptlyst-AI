@@ -20,6 +20,7 @@ from app.services.llm.base import (
     LLMTimeoutError,
 )
 from app.services.llm.context import build_conversation_context
+from app.services.llm.groq import GroqProvider
 from app.services.llm.mock import MockLLMProvider
 
 logger = logging.getLogger(__name__)
@@ -54,8 +55,20 @@ def get_llm_provider() -> BaseLLMProvider:
     if provider_name == "disabled":
         raise LLMConfigurationError("LLM provider is explicitly disabled.")
 
+    if provider_name == "groq":
+        api_key = settings.groq_api_key.get_secret_value().strip()
+        if not api_key:
+            raise LLMConfigurationError(
+                "Groq API key is not configured. Set GROQ_API_KEY in the environment."
+            )
+        _global_provider = GroqProvider(
+            api_key=api_key,
+            model_name=settings.llm_model,
+        )
+        return _global_provider
+
     raise LLMConfigurationError(
-        f"Unsupported LLM provider '{provider_name}'. Live providers are not enabled in Phase 1."
+        f"Unsupported LLM provider '{provider_name}'."
     )
 
 

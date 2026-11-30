@@ -64,6 +64,10 @@ class LLMResponse(BaseModel):
     model: str
     usage: LLMUsage = Field(default_factory=LLMUsage)
     finish_reason: str = "stop"
+    # Optional provider metadata — absent for mock provider, present for live providers.
+    # Defaults preserve full backward compatibility with existing tests and mock provider.
+    latency_ms: int = 0
+    request_id: str | None = None
 
 
 class BaseLLMProvider(ABC):

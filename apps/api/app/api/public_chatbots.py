@@ -95,6 +95,13 @@ def _map_orchestrator_error_to_public_message(result: OrchestrationResult) -> st
     ):
         return "The AI assistant timed out while generating a response. Your message was saved."
 
+    if result.error_code == OrchestratorErrorCode.CONTEXT_BUDGET_EXCEEDED:
+        return (
+            "Your message could not be processed because the request exceeds the "
+            "supported context size. Please shorten your message and try again. "
+            "Your message was saved."
+        )
+
     # General provider error, lease fencing, settlement failures, pre-dispatch failures, etc.
     return "The AI assistant is temporarily unavailable. Your message was saved."
 
