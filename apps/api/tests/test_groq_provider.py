@@ -587,12 +587,17 @@ async def test_groq_non_integer_token_field_raises_ambiguous() -> None:
 
 
 @pytest.mark.asyncio
-async def test_groq_inconsistent_total_tokens_logs_warning_but_succeeds(caplog) -> None:
+async def test_groq_inconsistent_total_tokens_logs_warning_but_succeeds(caplog, monkeypatch) -> None:
     """Inconsistent total_tokens logs a warning but must not raise."""
+    import logging
+    import app.services.llm.groq as groq_module
+
+    monkeypatch.setattr(groq_module.logger, "disabled", False)
+    monkeypatch.setattr(groq_module.logger, "propagate", True)
+
     body = _make_success_response(prompt_tokens=10, completion_tokens=5, total_tokens=99)
     transport = _mock_transport(body)
     provider = _make_provider(transport=transport)
-    import logging
     with caplog.at_level(logging.WARNING, logger="app.services.llm.groq"):
         response = await provider.generate_reply(_DEFAULT_MESSAGES)
     assert response.usage.prompt_tokens == 10
