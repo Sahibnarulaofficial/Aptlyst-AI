@@ -880,7 +880,12 @@ async def settle_reservation(
     # 8. Create Immutable Audit LLMUsageLog
     usage_log: LLMUsageLog | None = None
     if a_tokens > 0 or a_cost > 0:
-        p_name = provider or (pricing.model_name.split("-")[0] if pricing else "mock")
+        if provider:
+            p_name = provider
+        elif pricing is not None and pricing.is_mock:
+            p_name = "mock"
+        else:
+            p_name = "unknown"
         m_name = model or (pricing.model_name if pricing else "mock-gpt-4o-mini")
         v_name = pricing_version or (pricing.pricing_version if pricing else "dev-mock-2026-v1")
         if p_tokens is not None and c_tokens is not None:

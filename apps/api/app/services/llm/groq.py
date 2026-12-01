@@ -172,6 +172,13 @@ class GroqProvider(BaseLLMProvider):
             raise LLMTimeoutError(
                 f"Groq request timed out ({type(exc).__name__})."
             ) from None
+        except httpx.HTTPError as exc:
+            # Remaining transport/protocol/decoding errors (e.g. RemoteProtocolError,
+            # ReadError, WriteError, CloseError, DecodingError) — sanitize and treat as ambiguous.
+            raise LLMProviderError(
+                f"Groq transport error ({type(exc).__name__}); outcome is ambiguous.",
+                is_definite_rejection=False,
+            ) from None
 
         end_time = time.monotonic()
         latency_ms = int((end_time - start_time) * 1000)
