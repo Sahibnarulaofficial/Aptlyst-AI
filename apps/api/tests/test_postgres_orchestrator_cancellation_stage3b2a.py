@@ -65,7 +65,7 @@ async def _seed_org_and_message(session_factory, created_orgs: list[uuid.UUID]):
         bp = OrganizationBillingPeriod(
             id=bp_id,
             organization_id=org_id,
-            plan_type="free",
+            plan_tier="free",
             period_start=now - timedelta(days=1),
             period_end=now + timedelta(days=29),
             monthly_token_quota=100_000,
