@@ -41,7 +41,7 @@ pytestmark = [SKIP_IF_OPTIONAL_POSTGRES, pytest.mark.pg_stage3b2a_integration]
 
 @pytest_asyncio.fixture
 async def pg16_session_factory():
-    engine = await resolve_verified_async_pg_engine()
+    engine, _, _ = await resolve_verified_async_pg_engine()
     session_factory = create_verified_async_session_factory(engine)
     created_orgs: list[uuid.UUID] = []
     try:
