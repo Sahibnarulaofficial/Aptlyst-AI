@@ -23,6 +23,7 @@ Guarantees & Architecture:
      immediately without re-invoking the provider or creating duplicate charges.
 """
 
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import enum
@@ -77,6 +78,99 @@ from app.services.llm.context import (
 from app.services.llm.service import get_llm_provider
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_provider_name(provider: BaseLLMProvider | None) -> str:
+    """Resolve the explicit provider identifier from the provider instance or config."""
+    if provider is not None:
+        raw_name = getattr(provider, "provider_name", None)
+        if isinstance(raw_name, str) and raw_name.strip() and raw_name.strip().lower() != "unknown":
+            return raw_name.strip().lower()
+    configured = settings.llm_provider.strip().lower()
+    return configured or "unknown"
+
+
+def _sanitize_pre_dispatch_error(exc: Exception) -> str:
+    """Return a safe, prompt-free diagnostic summary for pre-dispatch context errors."""
+    if isinstance(exc, ContextBudgetExceededError):
+        return "Context budget exceeded"
+    return f"Pre-dispatch context error ({type(exc).__name__})"
+
+
+async def _quarantine_on_cancel(
+    db: AsyncSession,
+    *,
+    task_id: uuid.UUID,
+    attempt_id: uuid.UUID,
+    worker_lease_token: uuid.UUID,
+    task_fallback: GenerationTask,
+    attempt_fallback: GenerationTaskAttempt,
+    error_message: str,
+) -> None:
+    """Persist fenced ambiguity quarantine when an in-flight turn is cancelled.
+
+    Runs inside a bounded asyncio.shield() so the outer cancellation does not abort
+    the quarantine commit. Clears any pending/aborted transaction on `db`, and falls
+    back to a fresh AsyncSession on `db.bind` if `db` itself is unusable.
+    """
+
+    async def _apply_quarantine(session: AsyncSession) -> None:
+        res_t = await session.execute(
+            select(GenerationTask).where(GenerationTask.id == task_id).with_for_update()
+        )
+        t_rec = res_t.scalar_one_or_none() or task_fallback
+        res_a = await session.execute(
+            select(GenerationTaskAttempt).where(GenerationTaskAttempt.id == attempt_id).with_for_update()
+        )
+        a_rec = res_a.scalar_one_or_none() or attempt_fallback
+
+        if t_rec.lease_token != worker_lease_token:
+            a_rec.status = GenerationAttemptStatus.stale_received
+            a_rec.error_type = "CancelledError"
+            a_rec.error_message = "Worker lease expired before cancellation quarantine"
+        else:
+            a_rec.status = GenerationAttemptStatus.ambiguous
+            a_rec.error_type = "CancelledError"
+            a_rec.error_message = error_message
+            t_rec.status = GenerationTaskStatus.reconciliation_needed
+            t_rec.last_error = error_message
+        await session.commit()
+
+    async def _run_shielded() -> None:
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        try:
+            await _apply_quarantine(db)
+            return
+        except Exception as primary_exc:
+            logger.warning(
+                "Primary session quarantine failed on cancellation for task %s (%s); trying fresh session",
+                task_id,
+                type(primary_exc).__name__,
+            )
+        bind = getattr(db, "bind", None)
+        if bind is not None:
+            try:
+                async with AsyncSession(bind=bind, expire_on_commit=False) as recovery_db:
+                    await _apply_quarantine(recovery_db)
+            except Exception as fallback_exc:
+                logger.error(
+                    "Fallback session quarantine failed on cancellation for task %s (%s)",
+                    task_id,
+                    type(fallback_exc).__name__,
+                )
+
+    try:
+        await asyncio.wait_for(_run_shielded(), timeout=5.0)
+    except BaseException as cancel_exc:
+        if not isinstance(cancel_exc, asyncio.CancelledError):
+            logger.error(
+                "Cancellation quarantine did not complete cleanly for task %s (%s)",
+                task_id,
+                type(cancel_exc).__name__,
+            )
 
 
 class OrchestratorErrorCode(str, enum.Enum):
@@ -463,13 +557,14 @@ async def orchestrate_assistant_reply(
             error_message=f"Exceeded max attempts ({task.max_attempts})",
         )
 
+    resolved_provider_name = _resolve_provider_name(provider)
     attempt = GenerationTaskAttempt(
         id=uuid.uuid4(),
         generation_task_id=task.id,
         attempt_number=next_attempt_number,
         lease_token=task.lease_token,
         status=GenerationAttemptStatus.claimed,
-        provider=resolved_pricing.model_name.split("-")[0],
+        provider=resolved_provider_name,
         model=resolved_pricing.model_name,
     )
     task.attempts = next_attempt_number
@@ -495,10 +590,11 @@ async def orchestrate_assistant_reply(
             safety_margin_tokens=PROVIDER_OVERHEAD_SAFETY_MARGIN_TOKENS,
         )
     except Exception as exc:
-        logger.error("Pre-dispatch context building error: %s", exc)
+        sanitized_error = _sanitize_pre_dispatch_error(exc)
+        logger.error("Pre-dispatch context building error (%s)", type(exc).__name__)
         attempt.status = GenerationAttemptStatus.failed
         attempt.error_type = type(exc).__name__
-        attempt.error_message = str(exc)
+        attempt.error_message = sanitized_error
         if active_reservation is not None:
             await release_reservation(
                 db,
@@ -507,14 +603,14 @@ async def orchestrate_assistant_reply(
                 now=current_time,
             )
         task.status = GenerationTaskStatus.failed
-        task.last_error = f"Pre-dispatch context error: {exc}"
+        task.last_error = sanitized_error
         await db.commit()
         return OrchestrationResult(
             status=GenerationStatus.failed,
             task=task,
             attempt=attempt,
             error_code=OrchestratorErrorCode.PRE_DISPATCH_FAILURE,
-            error_message=str(exc),
+            error_message=sanitized_error,
         )
 
     # -------------------------------------------------------------------------
@@ -558,6 +654,7 @@ async def orchestrate_assistant_reply(
     # -------------------------------------------------------------------------
 
     active_provider = provider or get_llm_provider()
+    resolved_provider_name = _resolve_provider_name(active_provider)
     llm_response: LLMResponse | None = None
     provider_error: Exception | None = None
 
@@ -569,6 +666,21 @@ async def orchestrate_assistant_reply(
             max_tokens=min(settings.llm_max_output_tokens, resolved_pricing.max_output_tokens),
             timeout_seconds=settings.llm_timeout_seconds,
         )
+    except asyncio.CancelledError:
+        logger.warning(
+            "Generation cancelled during provider I/O for task %s; quarantining to reconciliation_needed",
+            task.id,
+        )
+        await _quarantine_on_cancel(
+            db,
+            task_id=task.id,
+            attempt_id=attempt.id,
+            worker_lease_token=worker_lease_token,
+            task_fallback=task,
+            attempt_fallback=attempt,
+            error_message="Generation cancelled during provider request after dispatch",
+        )
+        raise
     except Exception as exc:
         provider_error = exc
 
@@ -738,6 +850,10 @@ async def orchestrate_assistant_reply(
                 error_message="Active reservation missing at settlement time",
             )
 
+        response_latency_ms = max(0, getattr(llm_response, "latency_ms", 0))
+        response_request_id = getattr(llm_response, "request_id", None)
+        response_model = getattr(llm_response, "model", None) or resolved_pricing.model_name
+
         # Settle Reservation
         settle_result = await settle_reservation(
             db,
@@ -748,6 +864,10 @@ async def orchestrate_assistant_reply(
             prompt_tokens=p_tokens,
             completion_tokens=c_tokens,
             pricing=resolved_pricing,
+            provider=resolved_provider_name,
+            model=response_model,
+            pricing_version=resolved_pricing.pricing_version,
+            latency_ms=response_latency_ms,
             now=current_time,
         )
 
@@ -756,10 +876,14 @@ async def orchestrate_assistant_reply(
             # and route task to reconciliation_needed; never repeat provider call!
             logger.error("Post-inference settlement failed for task %s: %s", task2.id, settle_result.message)
             attempt2.status = GenerationAttemptStatus.completed
+            attempt2.completed_at = current_time
             attempt2.response_content = llm_response.content
             attempt2.prompt_tokens = p_tokens
             attempt2.completion_tokens = c_tokens
             attempt2.cost_micros = actual_cost_micros
+            attempt2.latency_ms = response_latency_ms
+            attempt2.provider_request_id = response_request_id
+            attempt2.provider = resolved_provider_name
             task2.status = GenerationTaskStatus.reconciliation_needed
             task2.last_error = f"Settlement failed after provider output: {settle_result.message}"
             await db.commit()
@@ -774,12 +898,13 @@ async def orchestrate_assistant_reply(
         # Update attempt state to completed
         attempt2.status = GenerationAttemptStatus.completed
         attempt2.completed_at = current_time
+        attempt2.provider = resolved_provider_name
         attempt2.response_content = llm_response.content
         attempt2.prompt_tokens = p_tokens
         attempt2.completion_tokens = c_tokens
         attempt2.cost_micros = actual_cost_micros
-        attempt2.latency_ms = getattr(llm_response, "latency_ms", 0)
-        attempt2.provider_request_id = getattr(llm_response, "request_id", None)
+        attempt2.latency_ms = response_latency_ms
+        attempt2.provider_request_id = response_request_id
 
         # Persist Assistant Reply Message
         assistant_msg = Message(
@@ -825,6 +950,21 @@ async def orchestrate_assistant_reply(
                 cost_micros=actual_cost_micros,
                 is_idempotent_replay=True,
             )
+    except asyncio.CancelledError:
+        logger.warning(
+            "Generation cancelled during Transaction 2 for task %s; quarantining to reconciliation_needed",
+            task.id,
+        )
+        await _quarantine_on_cancel(
+            db,
+            task_id=task.id,
+            attempt_id=attempt.id,
+            worker_lease_token=worker_lease_token,
+            task_fallback=task,
+            attempt_fallback=attempt,
+            error_message="Generation cancelled during Transaction 2 settlement",
+        )
+        raise
     except Exception as exc:
         # Unexpected failure during Transaction 2 settlement / message persistence.
         # Clear aborted transaction via rollback, then in a clean transaction
@@ -845,10 +985,13 @@ async def orchestrate_assistant_reply(
             t_rec.last_error = f"Transaction 2 failed after provider dispatch: {exc}"
             if llm_response is not None:
                 a_rec.status = GenerationAttemptStatus.completed
+                a_rec.completed_at = current_time
                 a_rec.response_content = llm_response.content
                 a_rec.prompt_tokens = getattr(llm_response.usage, "prompt_tokens", 0)
                 a_rec.completion_tokens = getattr(llm_response.usage, "completion_tokens", 0)
                 a_rec.cost_micros = actual_cost_micros
+                a_rec.latency_ms = max(0, getattr(llm_response, "latency_ms", 0))
+                a_rec.provider_request_id = getattr(llm_response, "request_id", None)
             else:
                 a_rec.status = GenerationAttemptStatus.ambiguous
             a_rec.error_type = type(exc).__name__

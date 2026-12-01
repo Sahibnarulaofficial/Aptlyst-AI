@@ -73,6 +73,8 @@ class LLMResponse(BaseModel):
 class BaseLLMProvider(ABC):
     """Abstract base class for all LLM providers."""
 
+    provider_name: str = "unknown"
+
     @abstractmethod
     async def generate_reply(
         self,

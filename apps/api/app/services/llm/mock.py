@@ -29,6 +29,8 @@ class MockLLMProvider(BaseLLMProvider):
     - Strict rejection if instantiated in production unless explicitly allowed.
     """
 
+    provider_name: str = "mock"
+
     def __init__(
         self,
         model_name: str = "mock-gpt-4o-mini",
