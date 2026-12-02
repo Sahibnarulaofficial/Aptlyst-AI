@@ -616,3 +616,122 @@ async def test_cancellation_respects_lease_fencing_when_already_taken_over() -> 
     attempt_rec = list(db.attempts.values())[0]
     assert task_rec.lease_token == stolen_lease
     assert attempt_rec.status == GenerationAttemptStatus.stale_received
+
+
+@pytest.mark.asyncio
+async def test_stage3b2b_cached_tokens_settled_and_preserved_on_quarantine() -> None:
+    """Cached tokens settle at split rate and are preserved on attempt across quarantine paths."""
+    from app.models.conversation import Message, MessageSenderType
+
+    # 1. Successful settlement with cached_prompt_tokens > 0
+    bot, conv, bp, db, _ = _create_test_environment()
+    visitor_msg = Message(
+        id=uuid.uuid4(),
+        conversation_id=conv.id,
+        sender_type=MessageSenderType.visitor,
+        content="Cached turn",
+    )
+    db.messages[visitor_msg.id] = visitor_msg
+
+    class CachedGroqProvider(BaseLLMProvider):
+        provider_name = "groq"
+
+        async def generate_reply(self, *args, **kwargs) -> LLMResponse:
+            return LLMResponse(
+                content="Cached reply",
+                model="openai/gpt-oss-120b",
+                usage=LLMUsage(
+                    prompt_tokens=1000,
+                    completion_tokens=100,
+                    total_tokens=1100,
+                    cached_prompt_tokens=600,
+                ),
+                latency_ms=42,
+                request_id="req_cached_1",
+            )
+
+    with patch("app.services.llm.orchestrator.settings") as orch_settings:
+        orch_settings.llm_provider = "groq"
+        orch_settings.llm_model = "openai/gpt-oss-120b"
+        orch_settings.llm_max_context_messages = 10
+        orch_settings.llm_temperature = 0.7
+        orch_settings.llm_max_output_tokens = 1000
+        orch_settings.llm_timeout_seconds = 10.0
+
+        res = await orchestrate_assistant_reply(
+            db,
+            chatbot=bot,
+            conversation_id=conv.id,
+            visitor_message=visitor_msg,
+            pricing=GROQ_GPT_OSS_120B_PRICING,
+            provider=CachedGroqProvider(),
+        )
+
+    assert res.status == GenerationStatus.completed
+    # uncached 400*150k/1M = 60 + cached 600*75k/1M = 45 + out 100*600k/1M = 60 -> 165
+    assert res.cost_micros == 165
+    assert res.usage_log is not None
+    assert res.usage_log.cached_prompt_tokens == 600
+    assert res.attempt is not None
+    assert res.attempt.cached_prompt_tokens == 600
+
+    # 2. Settlement failure quarantine preserves attempt.cached_prompt_tokens
+    bot2, conv2, _, db2, _ = _create_test_environment()
+    msg2 = Message(
+        id=uuid.uuid4(),
+        conversation_id=conv2.id,
+        sender_type=MessageSenderType.visitor,
+        content="Settle fail",
+    )
+    db2.messages[msg2.id] = msg2
+    with patch("app.services.llm.orchestrator.settings") as orch_settings, \
+         patch(
+             "app.services.llm.orchestrator.settle_reservation",
+             new=AsyncMock(return_value=SettlementResult(success=False, message="forced settle failure")),
+         ):
+        orch_settings.llm_provider = "groq"
+        orch_settings.llm_model = "openai/gpt-oss-120b"
+        orch_settings.llm_max_context_messages = 10
+        orch_settings.llm_temperature = 0.7
+        orch_settings.llm_max_output_tokens = 1000
+        orch_settings.llm_timeout_seconds = 10.0
+        res2 = await orchestrate_assistant_reply(
+            db2,
+            chatbot=bot2,
+            conversation_id=conv2.id,
+            visitor_message=msg2,
+            pricing=GROQ_GPT_OSS_120B_PRICING,
+            provider=CachedGroqProvider(),
+        )
+    assert res2.status == GenerationStatus.failed
+    assert res2.attempt is not None
+    assert res2.attempt.cached_prompt_tokens == 600
+
+    # 3. Transaction 2 exception fallback preserves a_rec.cached_prompt_tokens
+    bot3, conv3, _, db3, _ = _create_test_environment()
+    msg3 = Message(
+        id=uuid.uuid4(),
+        conversation_id=conv3.id,
+        sender_type=MessageSenderType.visitor,
+        content="Tx2 error",
+    )
+    db3.messages[msg3.id] = msg3
+    with patch("app.services.llm.orchestrator.settings") as orch_settings, \
+         patch("app.services.llm.orchestrator.settle_reservation", new=AsyncMock(side_effect=RuntimeError("db boom"))):
+        orch_settings.llm_provider = "groq"
+        orch_settings.llm_model = "openai/gpt-oss-120b"
+        orch_settings.llm_max_context_messages = 10
+        orch_settings.llm_temperature = 0.7
+        orch_settings.llm_max_output_tokens = 1000
+        orch_settings.llm_timeout_seconds = 10.0
+        res3 = await orchestrate_assistant_reply(
+            db3,
+            chatbot=bot3,
+            conversation_id=conv3.id,
+            visitor_message=msg3,
+            pricing=GROQ_GPT_OSS_120B_PRICING,
+            provider=CachedGroqProvider(),
+        )
+    assert res3.status == GenerationStatus.failed
+    assert res3.attempt is not None
+    assert res3.attempt.cached_prompt_tokens == 600

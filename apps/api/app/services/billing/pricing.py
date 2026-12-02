@@ -162,6 +162,7 @@ class ModelPricing:
     output_rate_micros_per_million: int
     max_input_tokens: int
     max_output_tokens: int
+    cached_input_rate_micros_per_million: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.model_name, str) or not self.model_name.strip():
@@ -170,6 +171,11 @@ class ModelPricing:
             raise ValueError("pricing_version must be a non-empty string")
 
         validate_rate(self.input_rate_micros_per_million, "input_rate_micros_per_million")
+        if self.cached_input_rate_micros_per_million is not None:
+            validate_rate(
+                self.cached_input_rate_micros_per_million,
+                "cached_input_rate_micros_per_million",
+            )
         validate_rate(self.output_rate_micros_per_million, "output_rate_micros_per_million")
 
         validate_token_count(self.max_input_tokens, "max_input_tokens")
@@ -187,6 +193,15 @@ class ModelPricing:
             raise PricingOverflowError(
                 f"Configured rates and ceilings for model '{self.model_name}' exceed maximum turn cost capacity"
             )
+        if self.cached_input_rate_micros_per_million is not None:
+            max_cached_in_cost = calculate_token_cost_micros(
+                self.max_input_tokens,
+                self.cached_input_rate_micros_per_million,
+            )
+            if max_cached_in_cost + max_out_cost > MAX_MICROS_LIMIT:
+                raise PricingOverflowError(
+                    f"Configured cached rate and ceilings for model '{self.model_name}' exceed maximum turn cost capacity"
+                )
 
     @property
     def is_mock(self) -> bool:
@@ -222,15 +237,22 @@ class TurnCostEstimate:
     input_cost_micros: int
     output_cost_micros: int
     total_cost_micros: int
+    cached_prompt_tokens: int = 0
 
     def __post_init__(self) -> None:
         validate_token_count(self.prompt_tokens, "prompt_tokens")
+        validate_token_count(self.cached_prompt_tokens, "cached_prompt_tokens")
         validate_token_count(self.completion_tokens, "completion_tokens")
         validate_token_count(self.total_tokens, "total_tokens")
         validate_rate(self.input_cost_micros, "input_cost_micros")
         validate_rate(self.output_cost_micros, "output_cost_micros")
         validate_rate(self.total_cost_micros, "total_cost_micros")
 
+        if self.cached_prompt_tokens > self.prompt_tokens:
+            raise ValueError(
+                f"cached_prompt_tokens ({self.cached_prompt_tokens}) cannot exceed "
+                f"prompt_tokens ({self.prompt_tokens})"
+            )
         if self.total_tokens != self.prompt_tokens + self.completion_tokens:
             raise ValueError(
                 f"total_tokens ({self.total_tokens}) must equal "
@@ -248,14 +270,16 @@ def calculate_turn_cost(
     prompt_tokens: int,
     completion_tokens: int,
     enforce_limits: bool = False,
+    cached_prompt_tokens: int = 0,
 ) -> TurnCostEstimate:
     """Calculate input, output, and total costs for a turn in micro-dollars.
 
     Args:
         pricing: ModelPricing configuration specifying rates and ceilings.
-        prompt_tokens: Number of prompt (input) tokens consumed.
+        prompt_tokens: Number of prompt (input) tokens consumed (including cached).
         completion_tokens: Number of completion (output) tokens generated.
         enforce_limits: If True, raises TurnTokenLimitExceededError if token counts exceed ceilings.
+        cached_prompt_tokens: Subset of prompt_tokens served from provider prompt cache.
 
     Returns:
         TurnCostEstimate: Detailed token counts and micro-dollar costs.
@@ -264,7 +288,13 @@ def calculate_turn_cost(
         raise TypeError(f"pricing must be an instance of ModelPricing, got {type(pricing).__name__}")
 
     p_tokens = validate_token_count(prompt_tokens, "prompt_tokens")
+    cached_p_tokens = validate_token_count(cached_prompt_tokens, "cached_prompt_tokens")
     c_tokens = validate_token_count(completion_tokens, "completion_tokens")
+
+    if cached_p_tokens > p_tokens:
+        raise InvalidTokenCountError(
+            f"cached_prompt_tokens ({cached_p_tokens}) cannot exceed prompt_tokens ({p_tokens})"
+        )
 
     if enforce_limits:
         if p_tokens > pricing.max_input_tokens:
@@ -278,7 +308,16 @@ def calculate_turn_cost(
                 f"({pricing.max_output_tokens}) for model '{pricing.model_name}'"
             )
 
-    input_cost = calculate_token_cost_micros(p_tokens, pricing.input_rate_micros_per_million)
+    uncached_p_tokens = p_tokens - cached_p_tokens
+    cached_rate = (
+        pricing.cached_input_rate_micros_per_million
+        if pricing.cached_input_rate_micros_per_million is not None
+        else pricing.input_rate_micros_per_million
+    )
+
+    uncached_input_cost = calculate_token_cost_micros(uncached_p_tokens, pricing.input_rate_micros_per_million)
+    cached_input_cost = calculate_token_cost_micros(cached_p_tokens, cached_rate)
+    input_cost = uncached_input_cost + cached_input_cost
     output_cost = calculate_token_cost_micros(c_tokens, pricing.output_rate_micros_per_million)
     total_cost = input_cost + output_cost
 
@@ -298,6 +337,7 @@ def calculate_turn_cost(
         input_cost_micros=input_cost,
         output_cost_micros=output_cost,
         total_cost_micros=total_cost,
+        cached_prompt_tokens=cached_p_tokens,
     )
 
 
@@ -413,6 +453,8 @@ GROQ_GPT_OSS_120B_PRICING = ModelPricing(
     pricing_version=GROQ_PRICING_VERSION,
     # $0.15 / 1M tokens → 150,000 microdollars / 1M tokens (uncached rate)
     input_rate_micros_per_million=150_000,
+    # $0.075 / 1M tokens → 75,000 microdollars / 1M tokens (cached input rate)
+    cached_input_rate_micros_per_million=75_000,
     # $0.60 / 1M tokens → 600,000 microdollars / 1M tokens
     output_rate_micros_per_million=600_000,
     # Conservative reservation ceiling per turn (see note above)

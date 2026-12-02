@@ -318,7 +318,7 @@ def test_2j1_subprocess_worker_and_alembic_startup_isolation() -> None:
         text=True,
     )
     assert mig_res.returncode == 0, f"Alembic isolated boot failed:\n{mig_res.stderr}"
-    assert "a4b5c6d7e8f3" in mig_res.stdout
+    assert "b5c6d7e8f9a4" in mig_res.stdout
 
 
 # =============================================================================

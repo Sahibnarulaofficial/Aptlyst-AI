@@ -644,6 +644,8 @@ async def orchestrate_assistant_reply(
 
     attempt.status = GenerationAttemptStatus.dispatched
     attempt.dispatched_at = current_time
+    task_id: uuid.UUID = task.id
+    attempt_id: uuid.UUID = attempt.id
 
     # COMMIT Transaction 1: Dispatch marker is now durably persisted in database.
     # From this point forward, the reservation CANNOT be released without reconciliation.
@@ -669,12 +671,12 @@ async def orchestrate_assistant_reply(
     except asyncio.CancelledError:
         logger.warning(
             "Generation cancelled during provider I/O for task %s; quarantining to reconciliation_needed",
-            task.id,
+            task_id,
         )
         await _quarantine_on_cancel(
             db,
-            task_id=task.id,
-            attempt_id=attempt.id,
+            task_id=task_id,
+            attempt_id=attempt_id,
             worker_lease_token=worker_lease_token,
             task_fallback=task,
             attempt_fallback=attempt,
@@ -820,6 +822,7 @@ async def orchestrate_assistant_reply(
         assert llm_response is not None
 
         p_tokens = llm_response.usage.prompt_tokens
+        cached_p_tokens = llm_response.usage.cached_prompt_tokens
         c_tokens = llm_response.usage.completion_tokens
         total_tokens = p_tokens + c_tokens
 
@@ -827,6 +830,7 @@ async def orchestrate_assistant_reply(
             pricing=resolved_pricing,
             prompt_tokens=p_tokens,
             completion_tokens=c_tokens,
+            cached_prompt_tokens=cached_p_tokens,
         )
         actual_cost_micros = cost_estimate.total_cost_micros
 
@@ -862,6 +866,7 @@ async def orchestrate_assistant_reply(
             actual_tokens=total_tokens,
             actual_cost_micros=actual_cost_micros,
             prompt_tokens=p_tokens,
+            cached_prompt_tokens=cached_p_tokens,
             completion_tokens=c_tokens,
             pricing=resolved_pricing,
             provider=resolved_provider_name,
@@ -879,6 +884,7 @@ async def orchestrate_assistant_reply(
             attempt2.completed_at = current_time
             attempt2.response_content = llm_response.content
             attempt2.prompt_tokens = p_tokens
+            attempt2.cached_prompt_tokens = cached_p_tokens
             attempt2.completion_tokens = c_tokens
             attempt2.cost_micros = actual_cost_micros
             attempt2.latency_ms = response_latency_ms
@@ -901,6 +907,7 @@ async def orchestrate_assistant_reply(
         attempt2.provider = resolved_provider_name
         attempt2.response_content = llm_response.content
         attempt2.prompt_tokens = p_tokens
+        attempt2.cached_prompt_tokens = cached_p_tokens
         attempt2.completion_tokens = c_tokens
         attempt2.cost_micros = actual_cost_micros
         attempt2.latency_ms = response_latency_ms
@@ -953,12 +960,12 @@ async def orchestrate_assistant_reply(
     except asyncio.CancelledError:
         logger.warning(
             "Generation cancelled during Transaction 2 for task %s; quarantining to reconciliation_needed",
-            task.id,
+            task_id,
         )
         await _quarantine_on_cancel(
             db,
-            task_id=task.id,
-            attempt_id=attempt.id,
+            task_id=task_id,
+            attempt_id=attempt_id,
             worker_lease_token=worker_lease_token,
             task_fallback=task,
             attempt_fallback=attempt,
@@ -969,15 +976,15 @@ async def orchestrate_assistant_reply(
         # Unexpected failure during Transaction 2 settlement / message persistence.
         # Clear aborted transaction via rollback, then in a clean transaction
         # mark task as reconciliation_needed and commit so liability is preserved!
-        logger.exception("Unexpected error in Transaction 2 for task %s: %s", task.id, exc)
+        logger.exception("Unexpected error in Transaction 2 for task %s: %s", task_id, exc)
         try:
             await db.rollback()
             res_t_rec = await db.execute(
-                select(GenerationTask).where(GenerationTask.id == task.id).with_for_update()
+                select(GenerationTask).where(GenerationTask.id == task_id).with_for_update()
             )
             t_rec = res_t_rec.scalar_one_or_none() or task
             res_a_rec = await db.execute(
-                select(GenerationTaskAttempt).where(GenerationTaskAttempt.id == attempt.id).with_for_update()
+                select(GenerationTaskAttempt).where(GenerationTaskAttempt.id == attempt_id).with_for_update()
             )
             a_rec = res_a_rec.scalar_one_or_none() or attempt
 
@@ -988,6 +995,7 @@ async def orchestrate_assistant_reply(
                 a_rec.completed_at = current_time
                 a_rec.response_content = llm_response.content
                 a_rec.prompt_tokens = getattr(llm_response.usage, "prompt_tokens", 0)
+                a_rec.cached_prompt_tokens = getattr(llm_response.usage, "cached_prompt_tokens", 0)
                 a_rec.completion_tokens = getattr(llm_response.usage, "completion_tokens", 0)
                 a_rec.cost_micros = actual_cost_micros
                 a_rec.latency_ms = max(0, getattr(llm_response, "latency_ms", 0))
