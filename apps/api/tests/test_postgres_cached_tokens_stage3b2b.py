@@ -202,10 +202,19 @@ def test_pg16_cached_tokens_migration_downgrade_backfill_and_upgrade() -> None:
             conn.execute(
                 text(
                     "INSERT INTO generation_tasks "
-                    "(id, organization_id, billing_period_id, conversation_id, visitor_message_id, status, attempts, max_attempts, lease_version, created_at, updated_at) "
-                    "VALUES (:id, :org_id, :bp_id, :conv_id, :msg_id, 'failed', 1, 3, 1, :now, :now)"
+                    "(id, organization_id, billing_period_id, conversation_id, visitor_message_id, status, lease_token, lease_expires_at, attempts, max_attempts, lease_version, created_at, updated_at) "
+                    "VALUES (:id, :org_id, :bp_id, :conv_id, :msg_id, 'failed', :lease_tok, :lease_exp, 1, 3, 1, :now, :now)"
                 ),
-                {"id": str(task_id), "org_id": str(org_id), "bp_id": str(bp_id), "conv_id": str(conv_id), "msg_id": str(msg_id), "now": now},
+                {
+                    "id": str(task_id),
+                    "org_id": str(org_id),
+                    "bp_id": str(bp_id),
+                    "conv_id": str(conv_id),
+                    "msg_id": str(msg_id),
+                    "lease_tok": str(uuid.uuid4()),
+                    "lease_exp": now + timedelta(minutes=5),
+                    "now": now,
+                },
             )
             conn.execute(
                 text(
@@ -285,6 +294,7 @@ async def test_pg16_cached_tokens_check_constraints(pg16_session_factory) -> Non
             conversation_id=conv_id,
             visitor_message_id=msg_id,
             status=GenerationTaskStatus.pending,
+            lease_expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
         )
         db.add(task)
         await db.commit()
@@ -374,13 +384,12 @@ async def test_pg16_orchestrate_cached_tokens_settlement_and_quarantine(pg16_ses
                 pricing=GROQ_GPT_OSS_120B_PRICING,
                 provider=CachedGroqProvider(),
             )
-
-    assert res.status == GenerationStatus.completed
-    assert res.cost_micros == 165
-    assert res.usage_log is not None
-    assert res.usage_log.cached_prompt_tokens == 600
-    assert res.attempt is not None
-    assert res.attempt.cached_prompt_tokens == 600
+            assert res.status == GenerationStatus.completed
+            assert res.cost_micros == 165
+            assert res.usage_log is not None
+            assert res.usage_log.cached_prompt_tokens == 600
+            assert res.attempt is not None
+            assert res.attempt.cached_prompt_tokens == 600
 
     # Verify quarantine preservation on Tx2 failure in PG16
     _, _, bot_id2, conv_id2, msg_id2 = await _seed_org_period_task(session_factory, created_orgs)
@@ -405,7 +414,6 @@ async def test_pg16_orchestrate_cached_tokens_settlement_and_quarantine(pg16_ses
                 pricing=GROQ_GPT_OSS_120B_PRICING,
                 provider=CachedGroqProvider(),
             )
-
-    assert res2.status == GenerationStatus.failed
-    assert res2.attempt is not None
-    assert res2.attempt.cached_prompt_tokens == 600
+            assert res2.status == GenerationStatus.failed
+            assert res2.attempt is not None
+            assert res2.attempt.cached_prompt_tokens == 600
