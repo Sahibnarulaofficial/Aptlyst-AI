@@ -355,20 +355,42 @@ class GroqProvider(BaseLLMProvider):
                     is_definite_rejection=False,
                 )
 
-        # Fail closed if cached input tokens are reported > 0:
-        # Existing ModelPricing/accounting cannot yet represent Groq's split
-        # cached input rate ($0.075/M vs $0.15/M uncached) without Stage 3B.2.
+        # Extract and validate optional cached prompt tokens.
+        # Groq reports cached_tokens as a subset of prompt_tokens (0 <= cached <= prompt_tokens).
+        cached_tokens = 0
         prompt_details = raw_usage.get("prompt_tokens_details")
-        if isinstance(prompt_details, dict):
-            cached_tokens = prompt_details.get("cached_tokens")
-            if isinstance(cached_tokens, int) and not isinstance(cached_tokens, bool) and cached_tokens > 0:
+        if prompt_details is not None:
+            if not isinstance(prompt_details, dict):
                 raise LLMProviderError(
-                    "Groq response reported cached_tokens > 0, which cannot be "
-                    "accounted separately in Stage 3B.1 (requires Stage 3B.2); "
+                    "Groq usage.prompt_tokens_details is not an object; "
                     "outcome is ambiguous.",
                     status_code=200,
                     is_definite_rejection=False,
                 )
+            raw_cached = prompt_details.get("cached_tokens")
+            if raw_cached is not None:
+                if isinstance(raw_cached, bool) or not isinstance(raw_cached, int):
+                    raise LLMProviderError(
+                        f"Groq usage.prompt_tokens_details.cached_tokens is not an integer "
+                        f"({type(raw_cached).__name__}); outcome is ambiguous.",
+                        status_code=200,
+                        is_definite_rejection=False,
+                    )
+                if raw_cached < 0:
+                    raise LLMProviderError(
+                        f"Groq usage.prompt_tokens_details.cached_tokens is negative ({raw_cached}); "
+                        "outcome is ambiguous.",
+                        status_code=200,
+                        is_definite_rejection=False,
+                    )
+                if raw_cached > prompt_tokens:
+                    raise LLMProviderError(
+                        f"Groq usage.prompt_tokens_details.cached_tokens ({raw_cached}) exceeds "
+                        f"prompt_tokens ({prompt_tokens}); outcome is ambiguous.",
+                        status_code=200,
+                        is_definite_rejection=False,
+                    )
+                cached_tokens = raw_cached
 
         # Warn on total_tokens inconsistency but use the actual reported values.
         # Do not raise — the content was successfully generated.
@@ -390,6 +412,7 @@ class GroqProvider(BaseLLMProvider):
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 total_tokens=total_tokens,
+                cached_prompt_tokens=cached_tokens,
             ),
             finish_reason=finish_reason,
             latency_ms=latency_ms,

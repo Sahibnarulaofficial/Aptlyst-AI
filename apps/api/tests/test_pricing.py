@@ -534,3 +534,71 @@ def test_model_pricing_is_mock_property() -> None:
         max_output_tokens=1_000,
     )
     assert real_pricing.is_mock is False
+
+
+def test_cached_token_pricing_zero_partial_and_full() -> None:
+    """Groq split-rate cached token pricing: zero, partial, and 100% cached."""
+    from app.services.billing.pricing import GROQ_GPT_OSS_120B_PRICING, calculate_max_turn_cost
+
+    # 1. Zero cached tokens: 1000 * 0.15/M + 200 * 0.60/M = 150 + 120 = 270
+    est_zero = calculate_turn_cost(GROQ_GPT_OSS_120B_PRICING, prompt_tokens=1000, completion_tokens=200, cached_prompt_tokens=0)
+    assert est_zero.cached_prompt_tokens == 0
+    assert est_zero.input_cost_micros == 150
+    assert est_zero.output_cost_micros == 120
+    assert est_zero.total_cost_micros == 270
+    assert est_zero.total_tokens == 1200
+
+    # 2. Partial cache (Groq docs example: 4641 prompt, 4608 cached -> 33 uncached, 1817 completion)
+    # uncached: ceil(33 * 150_000 / 1M) = 5; cached: ceil(4608 * 75_000 / 1M) = 346 -> input = 351
+    # output: ceil(1817 * 600_000 / 1M) = 1091 -> total = 1442
+    est_partial = calculate_turn_cost(
+        GROQ_GPT_OSS_120B_PRICING,
+        prompt_tokens=4641,
+        completion_tokens=1817,
+        cached_prompt_tokens=4608,
+    )
+    assert est_partial.cached_prompt_tokens == 4608
+    assert est_partial.input_cost_micros == 351
+    assert est_partial.output_cost_micros == 1091
+    assert est_partial.total_cost_micros == 1442
+    assert est_partial.total_tokens == 6458
+
+    # 3. Fully cached prompt: 1000 cached * 75_000/M = 75; 100 output * 600_000/M = 60 -> 135
+    est_full = calculate_turn_cost(
+        GROQ_GPT_OSS_120B_PRICING,
+        prompt_tokens=1000,
+        completion_tokens=100,
+        cached_prompt_tokens=1000,
+    )
+    assert est_full.input_cost_micros == 75
+    assert est_full.total_cost_micros == 135
+    assert est_full.total_tokens == 1100
+
+    # 4. Reservation ceiling remains conservative (assumes 0 cached tokens)
+    ceiling = calculate_max_turn_cost(GROQ_GPT_OSS_120B_PRICING)
+    assert ceiling.cached_prompt_tokens == 0
+    assert ceiling.input_cost_micros == calculate_token_cost_micros(
+        GROQ_GPT_OSS_120B_PRICING.max_input_tokens,
+        GROQ_GPT_OSS_120B_PRICING.input_rate_micros_per_million,
+    )
+
+
+def test_cached_token_pricing_mock_fallback_and_validation() -> None:
+    """Mock pricing without cached rate uses uncached rate; invalid cached inputs fail."""
+    est_mock = calculate_turn_cost(
+        MOCK_GPT_4O_MINI_PRICING,
+        prompt_tokens=1000,
+        completion_tokens=100,
+        cached_prompt_tokens=500,
+    )
+    assert est_mock.input_cost_micros == 150
+    assert est_mock.cached_prompt_tokens == 500
+
+    for bad_cached in (-1, True, "5", 1001):
+        with pytest.raises(InvalidTokenCountError):
+            calculate_turn_cost(
+                MOCK_GPT_4O_MINI_PRICING,
+                prompt_tokens=1000,
+                completion_tokens=100,
+                cached_prompt_tokens=bad_cached,  # type: ignore[arg-type]
+            )

@@ -737,24 +737,12 @@ def test_missing_pricing_raises_not_fallback() -> None:
 # ===========================================================================
 
 
-def test_groq_cached_token_accounting_limitation_documented() -> None:
-    """
-    KNOWN LIMITATION — Stage 3B.2 dependency:
-    ModelPricing and LLMUsage support a single input rate; they cannot safely
-    represent Groq's split cached/uncached input pricing.
-
-    The current pricing entry uses the UNCACHED rate ($0.15/M) for all prompt
-    tokens, which over-charges cached traffic (conservative, never under-charges).
-
-    This test asserts the current conservative behavior so a Stage 3B.2 fix
-    can verify the before/after.
-    """
-    # Confirm that there is only one input rate on the pricing object
-    assert hasattr(GROQ_GPT_OSS_120B_PRICING, "input_rate_micros_per_million")
-    # Confirm the rate matches the UNCACHED price ($0.15/M = 150,000 micros)
+def test_groq_cached_token_accounting_configured() -> None:
+    """Stage 3B.2b configures Groq's split uncached ($0.15/M) and cached ($0.075/M) input rates."""
     assert GROQ_GPT_OSS_120B_PRICING.input_rate_micros_per_million == 150_000
-    # Confirm there is NO separate cached rate field (Stage 3B.2 will add one)
-    assert not hasattr(GROQ_GPT_OSS_120B_PRICING, "cached_input_rate_micros_per_million")
+    assert GROQ_GPT_OSS_120B_PRICING.cached_input_rate_micros_per_million == 75_000
+    assert GROQ_GPT_OSS_120B_PRICING.output_rate_micros_per_million == 600_000
+    assert GROQ_GPT_OSS_120B_PRICING.pricing_version == "groq-2026-11"
 
 
 # ===========================================================================
@@ -908,16 +896,17 @@ async def test_groq_reasoning_only_with_null_content_fails_ambiguous() -> None:
 
 
 @pytest.mark.asyncio
-async def test_groq_cached_tokens_positive_fails_closed() -> None:
-    """When Groq reports cached_tokens > 0, provider must fail closed as ambiguous."""
+async def test_groq_cached_tokens_positive_succeeds() -> None:
+    """When Groq reports valid 0 < cached_tokens <= prompt_tokens, it is captured in LLMUsage."""
     body = _make_success_response(prompt_tokens=100, completion_tokens=10, total_tokens=110)
     body["usage"]["prompt_tokens_details"] = {"cached_tokens": 50}
     transport = _mock_transport(body)
     provider = _make_provider(transport=transport)
-    with pytest.raises(LLMProviderError) as exc_info:
-        await provider.generate_reply(_DEFAULT_MESSAGES)
-    assert exc_info.value.is_definite_rejection is False
-    assert "cached_tokens" in str(exc_info.value)
+    response = await provider.generate_reply(_DEFAULT_MESSAGES)
+    assert response.usage.prompt_tokens == 100
+    assert response.usage.cached_prompt_tokens == 50
+    assert response.usage.completion_tokens == 10
+    assert response.usage.total_tokens == 110
 
 
 @pytest.mark.asyncio
@@ -929,6 +918,54 @@ async def test_groq_cached_tokens_zero_succeeds() -> None:
     provider = _make_provider(transport=transport)
     response = await provider.generate_reply(_DEFAULT_MESSAGES)
     assert response.usage.prompt_tokens == 100
+    assert response.usage.cached_prompt_tokens == 0
+
+
+@pytest.mark.asyncio
+async def test_groq_cached_tokens_equal_to_prompt_tokens_succeeds() -> None:
+    """100% cached prompt (cached_tokens == prompt_tokens) is valid."""
+    body = _make_success_response(prompt_tokens=100, completion_tokens=10, total_tokens=110)
+    body["usage"]["prompt_tokens_details"] = {"cached_tokens": 100}
+    transport = _mock_transport(body)
+    provider = _make_provider(transport=transport)
+    response = await provider.generate_reply(_DEFAULT_MESSAGES)
+    assert response.usage.cached_prompt_tokens == 100
+
+
+@pytest.mark.asyncio
+async def test_groq_cached_tokens_missing_or_null_defaults_to_zero() -> None:
+    """Missing prompt_tokens_details, missing key, or None cached_tokens defaults to 0."""
+    for details in (None, {}, {"cached_tokens": None}):
+        body = _make_success_response(prompt_tokens=100, completion_tokens=10, total_tokens=110)
+        if details is not None:
+            body["usage"]["prompt_tokens_details"] = details
+        provider = _make_provider(transport=_mock_transport(body))
+        response = await provider.generate_reply(_DEFAULT_MESSAGES)
+        assert response.usage.cached_prompt_tokens == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_details",
+    [
+        "not-a-dict",
+        [1, 2, 3],
+        {"cached_tokens": -1},
+        {"cached_tokens": True},
+        {"cached_tokens": False},
+        {"cached_tokens": "50"},
+        {"cached_tokens": 12.5},
+        {"cached_tokens": 101},
+    ],
+)
+async def test_groq_cached_tokens_invalid_fails_closed(bad_details: object) -> None:
+    """Malformed details, negative, bool, non-int, or > prompt_tokens must fail closed."""
+    body = _make_success_response(prompt_tokens=100, completion_tokens=10, total_tokens=110)
+    body["usage"]["prompt_tokens_details"] = bad_details
+    provider = _make_provider(transport=_mock_transport(body))
+    with pytest.raises(LLMProviderError) as exc_info:
+        await provider.generate_reply(_DEFAULT_MESSAGES)
+    assert exc_info.value.is_definite_rejection is False
 
 
 def test_config_groq_api_requires_key_and_valid_model() -> None:

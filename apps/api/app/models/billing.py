@@ -356,6 +356,12 @@ class LLMUsageLog(Base):
         Integer,
         nullable=False,
     )
+    cached_prompt_tokens: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default="0",
+        default=0,
+    )
     completion_tokens: Mapped[int] = mapped_column(
         Integer,
         nullable=False,
@@ -400,7 +406,7 @@ class LLMUsageLog(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "prompt_tokens >= 0 AND completion_tokens >= 0 AND total_tokens >= 0 AND cost_micros >= 0 AND latency_ms >= 0",
+            "prompt_tokens >= 0 AND completion_tokens >= 0 AND total_tokens >= 0 AND cost_micros >= 0 AND latency_ms >= 0 AND cached_prompt_tokens >= 0 AND cached_prompt_tokens <= prompt_tokens",
             name="ck_usage_logs_non_negative",
         ),
         Index("ix_llm_usage_logs_org_created", "organization_id", "created_at"),

@@ -1695,3 +1695,106 @@ def test_counter_underflow_prevention_on_corrupted_period() -> None:
     assert res_settle.success is False
     assert res_settle.error_code == AccountingErrorCode.INVALID_TASK_STATE
     assert "less than reservation being settled" in (res_settle.message or "")
+
+
+def test_settle_reservation_cached_tokens_persistence_and_replay() -> None:
+    """settle_reservation persists cached_prompt_tokens, allows identical replay, and rejects conflicts."""
+    org_id = uuid.uuid4()
+    bp_id = uuid.uuid4()
+    t_id = uuid.uuid4()
+    r_id = uuid.uuid4()
+    now = datetime.now(timezone.utc)
+
+    bp = make_test_billing_period(period_id=bp_id, org_id=org_id, tokens_reserved=5_000, cost_micros_reserved=5_000, now=now)
+    task = make_test_task(task_id=t_id, org_id=org_id, period_id=bp_id)
+    reservation = UsageReservation(
+        id=r_id,
+        generation_task_id=t_id,
+        organization_id=org_id,
+        billing_period_id=bp_id,
+        tokens_reserved=5_000,
+        cost_micros_reserved=5_000,
+        status=ReservationStatus.active,
+    )
+    session = MockAsyncSession(
+        billing_periods={bp_id: bp},
+        tasks={t_id: task},
+        reservations={r_id: reservation},
+    )
+
+    res1 = run_async(
+        settle_reservation(
+            session,
+            reservation_id=r_id,
+            organization_id=org_id,
+            actual_tokens=1_200,
+            actual_cost_micros=200,
+            prompt_tokens=1_000,
+            cached_prompt_tokens=600,
+            completion_tokens=200,
+            now=now,
+        )
+    )
+    assert res1.success is True
+    assert res1.usage_log is not None
+    assert res1.usage_log.cached_prompt_tokens == 600
+
+    # Identical replay succeeds
+    res_replay = run_async(
+        settle_reservation(
+            session,
+            reservation_id=r_id,
+            organization_id=org_id,
+            actual_tokens=1_200,
+            actual_cost_micros=200,
+            prompt_tokens=1_000,
+            cached_prompt_tokens=600,
+            completion_tokens=200,
+            now=now,
+        )
+    )
+    assert res_replay.success is True
+    assert res_replay.is_idempotent_replay is True
+
+    # Conflicting cached_prompt_tokens replay is rejected
+    res_conflict = run_async(
+        settle_reservation(
+            session,
+            reservation_id=r_id,
+            organization_id=org_id,
+            actual_tokens=1_200,
+            actual_cost_micros=200,
+            prompt_tokens=1_000,
+            cached_prompt_tokens=400,
+            completion_tokens=200,
+            now=now,
+        )
+    )
+    assert res_conflict.success is False
+    assert res_conflict.error_code == AccountingErrorCode.CONFLICTING_SETTLEMENT
+
+
+def test_settle_reservation_invalid_cached_tokens_rejected() -> None:
+    """Invalid cached_prompt_tokens inputs fail validation cleanly."""
+    org_id = uuid.uuid4()
+    r_id = uuid.uuid4()
+    session = MockAsyncSession()
+
+    for kwargs in (
+        {"prompt_tokens": 100, "cached_prompt_tokens": -1, "completion_tokens": 50},
+        {"prompt_tokens": 100, "cached_prompt_tokens": True, "completion_tokens": 50},
+        {"prompt_tokens": 100, "cached_prompt_tokens": 101, "completion_tokens": 50},
+        {"prompt_tokens": None, "cached_prompt_tokens": 10, "completion_tokens": 50},
+    ):
+        res = run_async(
+            settle_reservation(
+                session,
+                reservation_id=r_id,
+                organization_id=org_id,
+                actual_tokens=150,
+                actual_cost_micros=50,
+                **kwargs,
+            )
+        )
+        assert res.success is False
+        assert res.error_code == AccountingErrorCode.INVALID_INPUT
