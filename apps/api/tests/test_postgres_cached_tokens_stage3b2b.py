@@ -108,11 +108,7 @@ async def _seed_org_period_task(session_factory, created_orgs: list[uuid.UUID]):
         )
         db.add(visitor_msg)
         await db.commit()
-        await db.refresh(visitor_msg)
-
-        bot_res = await db.execute(select(Chatbot).where(Chatbot.id == bot_id))
-        bot = bot_res.scalar_one()
-        return org_id, bp_id, bot, conv_id, visitor_msg
+        return org_id, bp_id, bot_id, conv_id, msg_id
 
 
 def test_pg16_cached_tokens_migration_downgrade_backfill_and_upgrade() -> None:
@@ -206,10 +202,10 @@ def test_pg16_cached_tokens_migration_downgrade_backfill_and_upgrade() -> None:
             conn.execute(
                 text(
                     "INSERT INTO generation_tasks "
-                    "(id, organization_id, conversation_id, visitor_message_id, status, attempts, max_attempts, lease_version, created_at, updated_at) "
-                    "VALUES (:id, :org_id, :conv_id, :msg_id, 'failed', 1, 3, 1, :now, :now)"
+                    "(id, organization_id, billing_period_id, conversation_id, visitor_message_id, status, attempts, max_attempts, lease_version, created_at, updated_at) "
+                    "VALUES (:id, :org_id, :bp_id, :conv_id, :msg_id, 'failed', 1, 3, 1, :now, :now)"
                 ),
-                {"id": str(task_id), "org_id": str(org_id), "conv_id": str(conv_id), "msg_id": str(msg_id), "now": now},
+                {"id": str(task_id), "org_id": str(org_id), "bp_id": str(bp_id), "conv_id": str(conv_id), "msg_id": str(msg_id), "now": now},
             )
             conn.execute(
                 text(
@@ -254,7 +250,7 @@ def test_pg16_cached_tokens_migration_downgrade_backfill_and_upgrade() -> None:
 async def test_pg16_cached_tokens_check_constraints(pg16_session_factory) -> None:
     """Verify PG16 CHECK constraints on llm_usage_logs and generation_task_attempts."""
     session_factory, created_orgs = pg16_session_factory
-    org_id, bp_id, _, conv_id, visitor_msg = await _seed_org_period_task(session_factory, created_orgs)
+    org_id, bp_id, _, conv_id, msg_id = await _seed_org_period_task(session_factory, created_orgs)
 
     # 1. llm_usage_logs rejects cached_prompt_tokens < 0 and cached_prompt_tokens > prompt_tokens
     for bad_cached in (-1, 101):
@@ -285,8 +281,9 @@ async def test_pg16_cached_tokens_check_constraints(pg16_session_factory) -> Non
         task = GenerationTask(
             id=uuid.uuid4(),
             organization_id=org_id,
+            billing_period_id=bp_id,
             conversation_id=conv_id,
-            visitor_message_id=visitor_msg.id,
+            visitor_message_id=msg_id,
             status=GenerationTaskStatus.pending,
         )
         db.add(task)
@@ -338,7 +335,7 @@ async def test_pg16_cached_tokens_check_constraints(pg16_session_factory) -> Non
 async def test_pg16_orchestrate_cached_tokens_settlement_and_quarantine(pg16_session_factory) -> None:
     """Real PG16 orchestration settles cached tokens at split rate and preserves them on Tx2 quarantine."""
     session_factory, created_orgs = pg16_session_factory
-    org_id, _, bot, conv_id, visitor_msg = await _seed_org_period_task(session_factory, created_orgs)
+    org_id, _, bot_id, conv_id, msg_id = await _seed_org_period_task(session_factory, created_orgs)
 
     class CachedGroqProvider(BaseLLMProvider):
         provider_name = "groq"
@@ -366,6 +363,9 @@ async def test_pg16_orchestrate_cached_tokens_settlement_and_quarantine(pg16_ses
         orch_settings.llm_timeout_seconds = 10.0
 
         async with session_factory() as db:
+            bot = await db.get(Chatbot, bot_id)
+            visitor_msg = await db.get(Message, msg_id)
+            assert bot is not None and visitor_msg is not None
             res = await orchestrate_assistant_reply(
                 db,
                 chatbot=bot,
@@ -383,7 +383,7 @@ async def test_pg16_orchestrate_cached_tokens_settlement_and_quarantine(pg16_ses
     assert res.attempt.cached_prompt_tokens == 600
 
     # Verify quarantine preservation on Tx2 failure in PG16
-    _, _, bot2, conv_id2, visitor_msg2 = await _seed_org_period_task(session_factory, created_orgs)
+    _, _, bot_id2, conv_id2, msg_id2 = await _seed_org_period_task(session_factory, created_orgs)
     with patch("app.services.llm.orchestrator.settings") as orch_settings, \
          patch("app.services.llm.orchestrator.settle_reservation", new=AsyncMock(side_effect=RuntimeError("pg16 tx2 fail"))):
         orch_settings.llm_provider = "groq"
@@ -394,6 +394,9 @@ async def test_pg16_orchestrate_cached_tokens_settlement_and_quarantine(pg16_ses
         orch_settings.llm_timeout_seconds = 10.0
 
         async with session_factory() as db:
+            bot2 = await db.get(Chatbot, bot_id2)
+            visitor_msg2 = await db.get(Message, msg_id2)
+            assert bot2 is not None and visitor_msg2 is not None
             res2 = await orchestrate_assistant_reply(
                 db,
                 chatbot=bot2,
