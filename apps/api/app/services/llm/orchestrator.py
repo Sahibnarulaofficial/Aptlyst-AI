@@ -644,6 +644,8 @@ async def orchestrate_assistant_reply(
 
     attempt.status = GenerationAttemptStatus.dispatched
     attempt.dispatched_at = current_time
+    task_id: uuid.UUID = task.id
+    attempt_id: uuid.UUID = attempt.id
 
     # COMMIT Transaction 1: Dispatch marker is now durably persisted in database.
     # From this point forward, the reservation CANNOT be released without reconciliation.
@@ -669,12 +671,12 @@ async def orchestrate_assistant_reply(
     except asyncio.CancelledError:
         logger.warning(
             "Generation cancelled during provider I/O for task %s; quarantining to reconciliation_needed",
-            task.id,
+            task_id,
         )
         await _quarantine_on_cancel(
             db,
-            task_id=task.id,
-            attempt_id=attempt.id,
+            task_id=task_id,
+            attempt_id=attempt_id,
             worker_lease_token=worker_lease_token,
             task_fallback=task,
             attempt_fallback=attempt,
@@ -958,12 +960,12 @@ async def orchestrate_assistant_reply(
     except asyncio.CancelledError:
         logger.warning(
             "Generation cancelled during Transaction 2 for task %s; quarantining to reconciliation_needed",
-            task.id,
+            task_id,
         )
         await _quarantine_on_cancel(
             db,
-            task_id=task.id,
-            attempt_id=attempt.id,
+            task_id=task_id,
+            attempt_id=attempt_id,
             worker_lease_token=worker_lease_token,
             task_fallback=task,
             attempt_fallback=attempt,
@@ -974,15 +976,15 @@ async def orchestrate_assistant_reply(
         # Unexpected failure during Transaction 2 settlement / message persistence.
         # Clear aborted transaction via rollback, then in a clean transaction
         # mark task as reconciliation_needed and commit so liability is preserved!
-        logger.exception("Unexpected error in Transaction 2 for task %s: %s", task.id, exc)
+        logger.exception("Unexpected error in Transaction 2 for task %s: %s", task_id, exc)
         try:
             await db.rollback()
             res_t_rec = await db.execute(
-                select(GenerationTask).where(GenerationTask.id == task.id).with_for_update()
+                select(GenerationTask).where(GenerationTask.id == task_id).with_for_update()
             )
             t_rec = res_t_rec.scalar_one_or_none() or task
             res_a_rec = await db.execute(
-                select(GenerationTaskAttempt).where(GenerationTaskAttempt.id == attempt.id).with_for_update()
+                select(GenerationTaskAttempt).where(GenerationTaskAttempt.id == attempt_id).with_for_update()
             )
             a_rec = res_a_rec.scalar_one_or_none() or attempt
 

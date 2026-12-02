@@ -219,10 +219,10 @@ def test_pg16_cached_tokens_migration_downgrade_backfill_and_upgrade() -> None:
             conn.execute(
                 text(
                     "INSERT INTO generation_task_attempts "
-                    "(id, generation_task_id, attempt_number, status, provider, model, created_at, updated_at) "
-                    "VALUES (:id, :task_id, 1, 'failed', 'groq', 'openai/gpt-oss-120b', :now, :now)"
+                    "(id, generation_task_id, attempt_number, lease_token, status, provider, model, created_at, updated_at) "
+                    "VALUES (:id, :task_id, 1, :lease_tok, 'failed', 'groq', 'openai/gpt-oss-120b', :now, :now)"
                 ),
-                {"id": str(attempt_id), "task_id": str(task_id), "now": now},
+                {"id": str(attempt_id), "task_id": str(task_id), "lease_tok": str(uuid.uuid4()), "now": now},
             )
 
         # Re-upgrade to head (b5c6d7e8f9a4)
@@ -312,6 +312,7 @@ async def test_pg16_cached_tokens_check_constraints(pg16_session_factory) -> Non
                     id=uuid.uuid4(),
                     generation_task_id=task_id,
                     attempt_number=idx,
+                    lease_token=uuid.uuid4(),
                     status=GenerationAttemptStatus.claimed,
                     provider="groq",
                     model="openai/gpt-oss-120b",
@@ -331,6 +332,7 @@ async def test_pg16_cached_tokens_check_constraints(pg16_session_factory) -> Non
                     id=uuid.uuid4(),
                     generation_task_id=task_id,
                     attempt_number=idx,
+                    lease_token=uuid.uuid4(),
                     status=GenerationAttemptStatus.completed if p_tok is not None else GenerationAttemptStatus.ambiguous,
                     provider="groq",
                     model="openai/gpt-oss-120b",
