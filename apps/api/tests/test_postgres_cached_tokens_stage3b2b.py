@@ -89,14 +89,14 @@ async def _seed_org_period_task(session_factory, created_orgs: list[uuid.UUID]):
                 name="Stage3B2b PG Bot",
                 status=ChatbotStatus.active,
                 instructions="You are helpful.",
-                public_id=f"pub_{org_id.hex[:12]}",
             )
         )
         db.add(
             Conversation(
                 id=conv_id,
+                organization_id=org_id,
                 chatbot_id=bot_id,
-                visitor_session_id=f"vis_{org_id.hex[:12]}",
+                visitor_id=f"vis_{org_id.hex[:12]}",
                 status=ConversationStatus.active,
             )
         )
@@ -121,6 +121,9 @@ def test_pg16_cached_tokens_migration_downgrade_backfill_and_upgrade() -> None:
     cfg = AlembicConfig("alembic.ini")
     org_id = uuid.uuid4()
     bp_id = uuid.uuid4()
+    bot_id = uuid.uuid4()
+    conv_id = uuid.uuid4()
+    msg_id = uuid.uuid4()
     task_id = uuid.uuid4()
     usage_id = uuid.uuid4()
     attempt_id = uuid.uuid4()
@@ -181,11 +184,32 @@ def test_pg16_cached_tokens_migration_downgrade_backfill_and_upgrade() -> None:
             )
             conn.execute(
                 text(
-                    "INSERT INTO generation_tasks "
-                    "(id, organization_id, status, attempts, max_attempts, lease_version, created_at, updated_at) "
-                    "VALUES (:id, :org_id, 'failed', 1, 3, 1, :now, :now)"
+                    "INSERT INTO chatbots (id, organization_id, name, instructions, status, created_at, updated_at) "
+                    "VALUES (:id, :org_id, 'MigBot', 'Help', 'active', :now, :now)"
                 ),
-                {"id": str(task_id), "org_id": str(org_id), "now": now},
+                {"id": str(bot_id), "org_id": str(org_id), "now": now},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO conversations (id, organization_id, chatbot_id, visitor_id, status, created_at, updated_at) "
+                    "VALUES (:id, :org_id, :bot_id, 'mig-vis', 'active', :now, :now)"
+                ),
+                {"id": str(conv_id), "org_id": str(org_id), "bot_id": str(bot_id), "now": now},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO messages (id, conversation_id, sender_type, content, created_at) "
+                    "VALUES (:id, :conv_id, 'visitor', 'hi', :now)"
+                ),
+                {"id": str(msg_id), "conv_id": str(conv_id), "now": now},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO generation_tasks "
+                    "(id, organization_id, conversation_id, visitor_message_id, status, attempts, max_attempts, lease_version, created_at, updated_at) "
+                    "VALUES (:id, :org_id, :conv_id, :msg_id, 'failed', 1, 3, 1, :now, :now)"
+                ),
+                {"id": str(task_id), "org_id": str(org_id), "conv_id": str(conv_id), "msg_id": str(msg_id), "now": now},
             )
             conn.execute(
                 text(
@@ -217,6 +241,9 @@ def test_pg16_cached_tokens_migration_downgrade_backfill_and_upgrade() -> None:
         with engine.begin() as conn:
             conn.execute(text("DELETE FROM generation_task_attempts WHERE id = :id"), {"id": str(attempt_id)})
             conn.execute(text("DELETE FROM generation_tasks WHERE id = :id"), {"id": str(task_id)})
+            conn.execute(text("DELETE FROM messages WHERE id = :id"), {"id": str(msg_id)})
+            conn.execute(text("DELETE FROM conversations WHERE id = :id"), {"id": str(conv_id)})
+            conn.execute(text("DELETE FROM chatbots WHERE id = :id"), {"id": str(bot_id)})
             conn.execute(text("DELETE FROM llm_usage_logs WHERE id = :id"), {"id": str(usage_id)})
             conn.execute(text("DELETE FROM organization_billing_periods WHERE id = :id"), {"id": str(bp_id)})
             conn.execute(text("DELETE FROM organizations WHERE id = :id"), {"id": str(org_id)})
@@ -227,7 +254,7 @@ def test_pg16_cached_tokens_migration_downgrade_backfill_and_upgrade() -> None:
 async def test_pg16_cached_tokens_check_constraints(pg16_session_factory) -> None:
     """Verify PG16 CHECK constraints on llm_usage_logs and generation_task_attempts."""
     session_factory, created_orgs = pg16_session_factory
-    org_id, bp_id, _, _, _ = await _seed_org_period_task(session_factory, created_orgs)
+    org_id, bp_id, _, conv_id, visitor_msg = await _seed_org_period_task(session_factory, created_orgs)
 
     # 1. llm_usage_logs rejects cached_prompt_tokens < 0 and cached_prompt_tokens > prompt_tokens
     for bad_cached in (-1, 101):
@@ -258,6 +285,8 @@ async def test_pg16_cached_tokens_check_constraints(pg16_session_factory) -> Non
         task = GenerationTask(
             id=uuid.uuid4(),
             organization_id=org_id,
+            conversation_id=conv_id,
+            visitor_message_id=visitor_msg.id,
             status=GenerationTaskStatus.pending,
         )
         db.add(task)
