@@ -260,6 +260,11 @@ class Settings(BaseSettings):
     visitor_session_secret_secondary: str = ""
     visitor_session_ttl_seconds: int = 604800  # 7 days (60 * 60 * 24 * 7)
 
+    # Organization BYOK envelope-encryption KEK configuration (never stored in DB).
+    # Must be explicitly configured before encrypting/decrypting BYOK credentials.
+    byok_active_kek_version: str = ""
+    byok_kek_keyring_json: SecretStr = SecretStr("")
+
     def model_post_init(self, __context: Any) -> None:
         """Validate configuration based on the active runtime process role."""
         validate_deployment_environment(self.environment)
