@@ -68,6 +68,15 @@ from app.services.llm.base import (
     LLMResponse,
     LLMTimeoutError,
 )
+from app.services.llm.entitlements import (
+    BYOKProviderConfig,
+    EntitlementBlockReason,
+    InferenceEntitlementMode,
+    OrganizationEntitlement,
+    TrialCreditStatus,
+    resolve_organization_llm_entitlement,
+    resolve_provider_for_entitlement,
+)
 from app.services.llm.context import (
     PROVIDER_OVERHEAD_SAFETY_MARGIN_TOKENS,
     ContextBudgetExceededError,
@@ -194,6 +203,10 @@ class OrchestratorErrorCode(str, enum.Enum):
     SUBSCRIPTION_INACTIVE = "SUBSCRIPTION_INACTIVE"
     GRACE_PERIOD_EXPIRED = "GRACE_PERIOD_EXPIRED"
     SUBSCRIPTION_NOT_FOUND = "SUBSCRIPTION_NOT_FOUND"
+    PROVIDER_ENTITLEMENT_BLOCKED = "PROVIDER_ENTITLEMENT_BLOCKED"
+    BYOK_NOT_CONFIGURED = "BYOK_NOT_CONFIGURED"
+    TRIAL_EXPIRED = "TRIAL_EXPIRED"
+    TRIAL_CREDITS_EXHAUSTED = "TRIAL_CREDITS_EXHAUSTED"
 
 
 @dataclass(frozen=True)
@@ -212,6 +225,26 @@ class OrchestrationResult:
     is_idempotent_replay: bool = False
 
 
+def _map_entitlement_block_to_error_code(
+    reason: EntitlementBlockReason | None,
+) -> OrchestratorErrorCode:
+    if reason == EntitlementBlockReason.NO_ACTIVE_BILLING_PERIOD:
+        return OrchestratorErrorCode.NO_ACTIVE_BILLING_PERIOD
+    if reason == EntitlementBlockReason.SUBSCRIPTION_INACTIVE:
+        return OrchestratorErrorCode.SUBSCRIPTION_INACTIVE
+    if reason == EntitlementBlockReason.GRACE_PERIOD_EXPIRED:
+        return OrchestratorErrorCode.GRACE_PERIOD_EXPIRED
+    if reason == EntitlementBlockReason.SUBSCRIPTION_NOT_FOUND:
+        return OrchestratorErrorCode.SUBSCRIPTION_NOT_FOUND
+    if reason == EntitlementBlockReason.BYOK_PROVIDER_NOT_CONFIGURED:
+        return OrchestratorErrorCode.BYOK_NOT_CONFIGURED
+    if reason == EntitlementBlockReason.TRIAL_EXPIRED:
+        return OrchestratorErrorCode.TRIAL_EXPIRED
+    if reason == EntitlementBlockReason.TRIAL_CREDITS_EXHAUSTED:
+        return OrchestratorErrorCode.TRIAL_CREDITS_EXHAUSTED
+    return OrchestratorErrorCode.PROVIDER_ENTITLEMENT_BLOCKED
+
+
 async def orchestrate_assistant_reply(
     db: AsyncSession,
     *,
@@ -223,6 +256,11 @@ async def orchestrate_assistant_reply(
     lease_duration_seconds: int = 60,
     max_task_attempts: int = 3,
     now: datetime | None = None,
+    expected_tenant_org_id: uuid.UUID | None = None,
+    trial_credit_status: TrialCreditStatus | None = None,
+    byok_config: BYOKProviderConfig | None = None,
+    requested_provider: str | None = None,
+    byok_provider_factory: Any = None,
 ) -> OrchestrationResult:
     """Coordinate reliable, durable, and fenced AI generation and settlement.
 
@@ -334,6 +372,67 @@ async def orchestrate_assistant_reply(
             error_code=OrchestratorErrorCode.NO_ACTIVE_BILLING_PERIOD,
             error_message="No active billing period found for organization",
         )
+
+    # 4b. Organization-Scoped Provider Entitlement Gate (never trust global singleton)
+    resolved_entitled_provider: BaseLLMProvider | None = None
+    explicit_entitlement_check = any(
+        x is not None
+        for x in (
+            expected_tenant_org_id,
+            trial_credit_status,
+            byok_config,
+            requested_provider,
+            byok_provider_factory,
+        )
+    )
+    enforce_entitlements = explicit_entitlement_check or (
+        provider is None and settings.llm_provider.strip().lower() not in ("mock", "disabled")
+    )
+    if enforce_entitlements:
+        entitlement = await resolve_organization_llm_entitlement(
+            db,
+            organization_id=chatbot.organization_id,
+            expected_tenant_org_id=expected_tenant_org_id,
+            billing_period=billing_period,
+            trial_credit_status=trial_credit_status,
+            byok_config=byok_config,
+            requested_provider=requested_provider,
+            now=current_time,
+        )
+        if not entitlement.is_allowed:
+            return OrchestrationResult(
+                status=GenerationStatus.failed,
+                error_code=_map_entitlement_block_to_error_code(entitlement.block_reason),
+                error_message=entitlement.message,
+            )
+        if provider is not None:
+            injected_name = _resolve_provider_name(provider)
+            if injected_name not in entitlement.permitted_providers:
+                return OrchestrationResult(
+                    status=GenerationStatus.failed,
+                    error_code=OrchestratorErrorCode.PROVIDER_ENTITLEMENT_BLOCKED,
+                    error_message=(
+                        f"Provider '{injected_name}' is not permitted for organization entitlement "
+                        f"mode '{entitlement.mode.value}'."
+                    ),
+                )
+        elif settings.llm_provider.strip().lower() != "mock":
+            try:
+                resolved_entitled_provider = resolve_provider_for_entitlement(
+                    entitlement,
+                    byok_provider_factory=byok_provider_factory,
+                )
+            except LLMConfigurationError as cfg_exc:
+                err_code = (
+                    OrchestratorErrorCode.BYOK_NOT_CONFIGURED
+                    if entitlement.mode == InferenceEntitlementMode.PAID_BYOK
+                    else OrchestratorErrorCode.PRE_DISPATCH_FAILURE
+                )
+                return OrchestrationResult(
+                    status=GenerationStatus.failed,
+                    error_code=err_code,
+                    error_message=str(cfg_exc),
+                )
 
     # 5. Acquire or Create GenerationTask with Lease Fencing
     worker_lease_token = uuid.uuid4()
@@ -557,7 +656,7 @@ async def orchestrate_assistant_reply(
             error_message=f"Exceeded max attempts ({task.max_attempts})",
         )
 
-    resolved_provider_name = _resolve_provider_name(provider)
+    resolved_provider_name = _resolve_provider_name(provider or resolved_entitled_provider)
     attempt = GenerationTaskAttempt(
         id=uuid.uuid4(),
         generation_task_id=task.id,
@@ -655,7 +754,7 @@ async def orchestrate_assistant_reply(
     # PHASE 6: LLM Provider Invocation (OUTSIDE Database Transaction)
     # -------------------------------------------------------------------------
 
-    active_provider = provider or get_llm_provider()
+    active_provider = provider or resolved_entitled_provider or get_llm_provider()
     resolved_provider_name = _resolve_provider_name(active_provider)
     llm_response: LLMResponse | None = None
     provider_error: Exception | None = None

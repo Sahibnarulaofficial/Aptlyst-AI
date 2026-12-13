@@ -85,10 +85,26 @@ async def test_groq_provider_records_groq_attribution_not_openai_gpt() -> None:
         transport=httpx.MockTransport(handler),
     )
 
+    from app.services.llm.entitlements import (
+        InferenceEntitlementMode,
+        OrganizationEntitlement,
+        TRIAL_ALLOWED_PROVIDERS,
+    )
+
+    trial_ent = OrganizationEntitlement(
+        mode=InferenceEntitlementMode.TRIAL_GROQ,
+        organization_id=bot.organization_id,
+        permitted_providers=TRIAL_ALLOWED_PROVIDERS,
+        is_trial=True,
+    )
+
     with patch("app.api.public_chatbots.settings") as pub_settings, patch(
         "app.services.llm.orchestrator.settings"
     ) as orch_settings, patch(
-        "app.services.llm.orchestrator.get_llm_provider",
+        "app.services.llm.orchestrator.resolve_organization_llm_entitlement",
+        new=AsyncMock(return_value=trial_ent),
+    ), patch(
+        "app.services.llm.orchestrator.resolve_provider_for_entitlement",
         return_value=groq_provider,
     ):
         pub_settings.llm_provider = "groq"
@@ -245,10 +261,26 @@ async def test_settlement_metadata_propagates_latency_and_request_id_on_success(
                 request_id="req_groq_98765",
             )
 
+    from app.services.llm.entitlements import (
+        InferenceEntitlementMode,
+        OrganizationEntitlement,
+        TRIAL_ALLOWED_PROVIDERS,
+    )
+
+    trial_ent = OrganizationEntitlement(
+        mode=InferenceEntitlementMode.TRIAL_GROQ,
+        organization_id=bot.organization_id,
+        permitted_providers=TRIAL_ALLOWED_PROVIDERS,
+        is_trial=True,
+    )
+
     with patch("app.api.public_chatbots.settings") as pub_settings, patch(
         "app.services.llm.orchestrator.settings"
     ) as orch_settings, patch(
-        "app.services.llm.orchestrator.get_llm_provider",
+        "app.services.llm.orchestrator.resolve_organization_llm_entitlement",
+        new=AsyncMock(return_value=trial_ent),
+    ), patch(
+        "app.services.llm.orchestrator.resolve_provider_for_entitlement",
         return_value=MetaProvider(),
     ):
         pub_settings.llm_provider = "groq"
