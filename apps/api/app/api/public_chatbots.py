@@ -86,6 +86,10 @@ def _map_orchestrator_error_to_public_message(result: OrchestrationResult) -> st
         OrchestratorErrorCode.SUBSCRIPTION_INACTIVE,
         OrchestratorErrorCode.GRACE_PERIOD_EXPIRED,
         OrchestratorErrorCode.SUBSCRIPTION_NOT_FOUND,
+        OrchestratorErrorCode.PROVIDER_ENTITLEMENT_BLOCKED,
+        OrchestratorErrorCode.BYOK_NOT_CONFIGURED,
+        OrchestratorErrorCode.TRIAL_EXPIRED,
+        OrchestratorErrorCode.TRIAL_CREDITS_EXHAUSTED,
     ):
         return "The AI assistant is currently unavailable due to organization service limits. Your message was saved."
 

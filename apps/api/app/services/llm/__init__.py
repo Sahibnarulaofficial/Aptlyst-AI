@@ -11,6 +11,15 @@ from app.services.llm.base import (
     LLMUsage,
 )
 from app.services.llm.context import build_conversation_context
+from app.services.llm.entitlements import (
+    BYOKProviderConfig,
+    EntitlementBlockReason,
+    InferenceEntitlementMode,
+    OrganizationEntitlement,
+    TrialCreditStatus,
+    resolve_organization_llm_entitlement,
+    resolve_provider_for_entitlement,
+)
 from app.services.llm.groq import GroqProvider
 from app.services.llm.mock import MockLLMProvider
 from app.services.llm.orchestrator import (
@@ -44,4 +53,11 @@ __all__ = [
     "OrchestrationResult",
     "OrchestratorErrorCode",
     "orchestrate_assistant_reply",
+    "BYOKProviderConfig",
+    "EntitlementBlockReason",
+    "InferenceEntitlementMode",
+    "OrganizationEntitlement",
+    "TrialCreditStatus",
+    "resolve_organization_llm_entitlement",
+    "resolve_provider_for_entitlement",
 ]

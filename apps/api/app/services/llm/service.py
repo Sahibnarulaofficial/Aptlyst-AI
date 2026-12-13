@@ -39,7 +39,13 @@ _global_provider: BaseLLMProvider | None = None
 
 
 def get_llm_provider() -> BaseLLMProvider:
-    """Resolve the active LLM provider based on application configuration."""
+    """Resolve the offline/test/admin LLM provider from static configuration.
+
+    SECURITY NOTICE:
+    This helper does NOT evaluate organization subscription or trial/BYOK
+    entitlements. Organization-scoped inference MUST resolve entitlements via
+    `resolve_organization_llm_entitlement` and `resolve_provider_for_entitlement`.
+    """
     global _global_provider
     if _global_provider is not None:
         return _global_provider
