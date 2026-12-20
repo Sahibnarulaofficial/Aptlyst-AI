@@ -115,14 +115,15 @@ async def _seed_org_period_and_sub(
             organization_id=org_id,
             name="ADR006 Bot",
             status=ChatbotStatus.active,
-            system_prompt="You are a test assistant.",
+            instructions="You are a test assistant.",
         )
         db.add(bot)
         await db.flush()
         conv = Conversation(
             id=uuid.uuid4(),
+            organization_id=org_id,
             chatbot_id=bot.id,
-            visitor_session_id=f"sess_{org_id.hex[:8]}",
+            visitor_id=f"sess_{org_id.hex[:8]}",
             status=ConversationStatus.active,
         )
         db.add(conv)
