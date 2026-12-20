@@ -440,3 +440,158 @@ def resolve_provider_for_entitlement(
         return resolved
 
     raise LLMConfigurationError("Unsupported entitlement mode; failing closed.")
+
+
+async def require_paid_byok_management_entitlement(
+    db: AsyncSession,
+    *,
+    organization_id: uuid.UUID | None,
+    billing_period: OrganizationBillingPeriod | None = None,
+    now: datetime | None = None,
+) -> OrganizationEntitlement:
+    """Authorize whether an organization may validate, add, or replace BYOK credentials.
+
+    Separate from inference entitlement resolution because a paid organization must
+    be able to configure its first BYOK key before inference becomes eligible.
+    """
+    current_time = now or datetime.now(timezone.utc)
+
+    if organization_id is None or not isinstance(organization_id, uuid.UUID):
+        return _blocked(
+            None,
+            EntitlementBlockReason.MISSING_ORGANIZATION_CONTEXT,
+            "Organization context is missing or invalid.",
+        )
+
+    period = billing_period
+    if period is None:
+        stmt_bp = select(OrganizationBillingPeriod).where(
+            OrganizationBillingPeriod.organization_id == organization_id,
+            OrganizationBillingPeriod.is_active == True,
+        )
+        period = (await db.execute(stmt_bp)).scalar_one_or_none()
+
+    if period is None or not period.is_active:
+        return _blocked(
+            organization_id,
+            EntitlementBlockReason.NO_ACTIVE_BILLING_PERIOD,
+            "No active billing period found for organization.",
+        )
+    if period.organization_id != organization_id:
+        return _blocked(
+            organization_id,
+            EntitlementBlockReason.TENANT_MISMATCH,
+            "Billing period does not belong to the requesting organization.",
+        )
+    if period.is_blocked:
+        return _blocked(
+            organization_id,
+            EntitlementBlockReason.BILLING_PERIOD_BLOCKED,
+            "Organization billing period is blocked.",
+        )
+    if period.period_end is None or current_time >= _ensure_utc(period.period_end):
+        return _blocked(
+            organization_id,
+            EntitlementBlockReason.SUBSCRIPTION_INACTIVE,
+            "Organization billing period has expired.",
+        )
+
+    normalized_period_tier = (period.plan_tier or "").strip().lower()
+    if not normalized_period_tier:
+        return _blocked(
+            organization_id,
+            EntitlementBlockReason.UNKNOWN_SUBSCRIPTION_STATE,
+            "Organization plan tier is missing; failing closed.",
+        )
+    if normalized_period_tier == "free":
+        return _blocked(
+            organization_id,
+            EntitlementBlockReason.SUBSCRIPTION_INACTIVE,
+            "BYOK configuration requires an active paid subscription.",
+            is_trial=True,
+        )
+
+    try:
+        _, is_prod = validate_deployment_environment(getattr(settings, "environment", None))
+    except ValueError:
+        return _blocked(
+            organization_id,
+            EntitlementBlockReason.ENVIRONMENT_PROVENANCE_INVALID,
+            "Deployment environment provenance is invalid; failing closed.",
+        )
+
+    required_sub_env = "live" if is_prod else "test"
+
+    def _is_sub_env_eligible(sub_obj: Subscription) -> bool:
+        raw_env = getattr(sub_obj, "environment", None)
+        sub_env = raw_env.strip().lower() if isinstance(raw_env, str) else ""
+        return sub_env == required_sub_env
+
+    sub_where = [
+        Subscription.organization_id == organization_id,
+        Subscription.environment == required_sub_env,
+    ]
+
+    stmt_subs = (
+        select(Subscription)
+        .where(*sub_where)
+        .order_by(Subscription.created_at.desc())
+    )
+    all_subs = [
+        s for s in (await db.execute(stmt_subs)).scalars().all() if _is_sub_env_eligible(s)
+    ]
+
+    eligible_subs = [
+        s
+        for s in all_subs
+        if s.status in (SubscriptionStatus.active, SubscriptionStatus.past_due)
+        and (s.plan_tier or "").strip().lower() != "free"
+    ]
+    if len(eligible_subs) > 1:
+        return _blocked(
+            organization_id,
+            EntitlementBlockReason.RECONCILIATION_REQUIRED,
+            "Multiple eligible subscriptions found; reconciliation required.",
+            is_paid=True,
+        )
+    if len(eligible_subs) == 0:
+        if all_subs:
+            return _blocked(
+                organization_id,
+                EntitlementBlockReason.SUBSCRIPTION_INACTIVE,
+                "Paid subscription is not in an eligible state for BYOK management.",
+                is_paid=True,
+            )
+        return _blocked(
+            organization_id,
+            EntitlementBlockReason.SUBSCRIPTION_NOT_FOUND,
+            "Paid subscription record not found.",
+            is_paid=True,
+        )
+
+    sub = eligible_subs[0]
+    if sub.status == SubscriptionStatus.past_due:
+        if sub.past_due_since is None:
+            return _blocked(
+                organization_id,
+                EntitlementBlockReason.GRACE_PERIOD_EXPIRED,
+                "Past-due subscription missing grace anchor; failing closed.",
+                is_paid=True,
+            )
+        grace_deadline = _ensure_utc(sub.past_due_since) + timedelta(
+            days=settings.billing_grace_period_days
+        )
+        if current_time >= grace_deadline:
+            return _blocked(
+                organization_id,
+                EntitlementBlockReason.GRACE_PERIOD_EXPIRED,
+                "Subscription past-due grace period has expired.",
+                is_paid=True,
+            )
+
+    return OrganizationEntitlement(
+        mode=InferenceEntitlementMode.PAID_BYOK,
+        organization_id=organization_id,
+        permitted_providers=SUPPORTED_BYOK_PROVIDERS,
+        is_paid=True,
+    )

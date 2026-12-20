@@ -1,9 +1,12 @@
 from contextlib import asynccontextmanager
 import logging
 from fastapi import FastAPI, Request, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.api.ai_providers import router as ai_providers_router
 from app.api.billing import router as billing_router, webhook_router as billing_webhook_router
 from app.api.chatbots import router as chatbots_router
 from app.api.health import router as health_router
@@ -53,6 +56,23 @@ def _apply_public_cors_headers(response: Response) -> Response:
         del response.headers["access-control-allow-credentials"]
     response.headers["Access-Control-Allow-Origin"] = "*"
     return response
+
+
+@app.exception_handler(RequestValidationError)
+async def sanitized_validation_exception_handler(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    """Return HTTP 422 while stripping raw `input` on secret-bearing BYOK fields."""
+    errors = []
+    redact_path = "/ai-providers" in request.url.path
+    for err in exc.errors():
+        clean_err = {k: v for k, v in err.items()}
+        loc = clean_err.get("loc") or ()
+        if redact_path or any(part == "api_key" for part in loc):
+            clean_err.pop("input", None)
+            clean_err.pop("ctx", None)
+        errors.append(clean_err)
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
 
 
 @app.exception_handler(RateLimitExceeded)
@@ -118,3 +138,4 @@ app.include_router(chatbots_router, prefix="/api/v1")
 app.include_router(public_chatbots_router, prefix="/api/v1")
 app.include_router(billing_router, prefix="/api/v1")
 app.include_router(billing_webhook_router, prefix="/api/v1")
+app.include_router(ai_providers_router, prefix="/api/v1")
