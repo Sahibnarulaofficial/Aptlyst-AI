@@ -521,18 +521,17 @@ async def require_paid_byok_management_entitlement(
             "Deployment environment provenance is invalid; failing closed.",
         )
 
+    required_sub_env = "live" if is_prod else "test"
+
     def _is_sub_env_eligible(sub_obj: Subscription) -> bool:
         raw_env = getattr(sub_obj, "environment", None)
         sub_env = raw_env.strip().lower() if isinstance(raw_env, str) else ""
-        if is_prod:
-            return sub_env == "live"
-        return bool(sub_env) and sub_env != "test"
+        return sub_env == required_sub_env
 
-    sub_where = [Subscription.organization_id == organization_id]
-    if is_prod:
-        sub_where.append(Subscription.environment == "live")
-    else:
-        sub_where.append(Subscription.environment != "test")
+    sub_where = [
+        Subscription.organization_id == organization_id,
+        Subscription.environment == required_sub_env,
+    ]
 
     stmt_subs = (
         select(Subscription)

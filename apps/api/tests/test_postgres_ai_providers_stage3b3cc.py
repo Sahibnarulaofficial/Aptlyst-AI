@@ -77,7 +77,13 @@ async def pg16_env():
         await engine.dispose()
 
 
-async def _seed_paid_org(session_factory, *, org_id: uuid.UUID, user_id: uuid.UUID) -> None:
+async def _seed_paid_org(
+    session_factory,
+    *,
+    org_id: uuid.UUID,
+    user_id: uuid.UUID,
+    environment: str = "test",
+) -> None:
     now = datetime.now(timezone.utc)
     async with session_factory() as db:
         db.add(Organization(id=org_id, name=f"BYOK API Org {org_id.hex[:8]}"))
@@ -113,7 +119,7 @@ async def _seed_paid_org(session_factory, *, org_id: uuid.UUID, user_id: uuid.UU
                 provider_customer_id=f"cust_{org_id.hex[:8]}",
                 provider_subscription_id=f"sub_{org_id.hex[:8]}",
                 merchant_account_id="ci_test_merchant",
-                environment="live",
+                environment=environment,
                 plan_tier="starter",
                 status=SubscriptionStatus.active,
                 current_period_start=now - timedelta(days=1),
@@ -221,11 +227,14 @@ async def test_pg16_cross_org_isolation_under_privileged_role(pg16_env) -> None:
     session_factory, created_orgs, kek_provider = pg16_env
     org_a = uuid.uuid4()
     org_b = uuid.uuid4()
+    org_live_in_ci = uuid.uuid4()
     user_a = uuid.uuid4()
     user_b = uuid.uuid4()
-    created_orgs.extend([org_a, org_b])
-    await _seed_paid_org(session_factory, org_id=org_a, user_id=user_a)
-    await _seed_paid_org(session_factory, org_id=org_b, user_id=user_b)
+    user_live = uuid.uuid4()
+    created_orgs.extend([org_a, org_b, org_live_in_ci])
+    await _seed_paid_org(session_factory, org_id=org_a, user_id=user_a, environment="test")
+    await _seed_paid_org(session_factory, org_id=org_b, user_id=user_b, environment="test")
+    await _seed_paid_org(session_factory, org_id=org_live_in_ci, user_id=user_live, environment="live")
 
     prev = dict(app.dependency_overrides)
     app.dependency_overrides[get_db] = _make_session_override(session_factory)
@@ -267,6 +276,14 @@ async def test_pg16_cross_org_isolation_under_privileged_role(pg16_env) -> None:
                 openai_b = next(item for item in r_list_b.json() if item["provider"] == "openai")
                 assert openai_b["is_configured"] is False
                 assert openai_b["status"] == "not_configured"
+
+                # ADR-006: live subscription provenance MUST be rejected in non-production CI
+                app.dependency_overrides[get_current_user] = lambda: CurrentUser(id=user_live, email="live@example.com")
+                r_live_denied = await client.put(
+                    f"/api/v1/organizations/{org_live_in_ci}/ai-providers/openai",
+                    json={"api_key": "sk-live-in-nonprod-must-fail"},
+                )
+                assert r_live_denied.status_code == 403
     finally:
         app.dependency_overrides.clear()
         app.dependency_overrides.update(prev)

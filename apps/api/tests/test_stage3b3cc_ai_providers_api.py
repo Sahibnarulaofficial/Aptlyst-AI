@@ -23,6 +23,7 @@ import pytest
 from pydantic import SecretStr
 
 from app.auth.dependencies import CurrentUser, get_current_user
+from app.config import settings
 from app.db.session import get_db
 from app.main import app
 from app.models.ai_provider_key import OrganizationAIProviderKey
@@ -83,7 +84,7 @@ def _make_subscription(
     *,
     status: SubscriptionStatus = SubscriptionStatus.active,
     plan_tier: str = "starter",
-    environment: str = "live",
+    environment: str = "test",
     now: datetime | None = None,
     end_delta: timedelta = timedelta(days=30),
     past_due_since: datetime | None = None,
@@ -612,3 +613,66 @@ async def test_default_validator_fails_closed() -> None:
     )
     assert resp.status_code == 503
     assert SENTINEL_SECRET not in resp.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runtime_env", "sub_env", "expected_status"),
+    [
+        # Production requires strictly 'live'
+        ("production", "live", 200),
+        ("production", "test", 403),
+        ("production", None, 403),
+        ("production", "", 403),
+        # Non-production requires strictly 'test'
+        ("test", "test", 200),
+        ("test", "live", 403),
+        ("test", None, 403),
+        ("test", "", 403),
+        ("test", "legacy", 403),
+        # Unknown runtime environment fails closed
+        ("unknown_env", "test", 403),
+    ],
+)
+async def test_adr006_environment_isolation_matrix(
+    monkeypatch: pytest.MonkeyPatch,
+    runtime_env: str,
+    sub_env: str | None,
+    expected_status: int,
+) -> None:
+    """Enforce strict ADR-006 provenance matching between runtime and subscription env."""
+    monkeypatch.setattr(settings, "environment", runtime_env)
+    org_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    user = CurrentUser(id=user_id, email="owner@example.com")
+    sub = _make_subscription(org_id, environment="placeholder")
+    sub.environment = sub_env  # type: ignore[assignment]
+    db = _InMemoryByokDb(
+        memberships=[_make_membership(org_id, user_id, MemberRole.owner)],
+        billing_periods=[_make_period(org_id)],
+        subscriptions=[sub],
+    )
+    validator = _StubValidator(BYOKValidationStatus.VALID)
+
+    resp_val = await _request(
+        "POST",
+        f"/api/v1/organizations/{org_id}/ai-providers/validate",
+        db=db,
+        user=user,
+        validator=validator,
+        json={"provider": "openai", "api_key": SENTINEL_SECRET},
+    )
+    assert resp_val.status_code == expected_status
+    assert SENTINEL_SECRET not in resp_val.text
+
+    with patch("app.api.ai_providers.encrypt_byok_secret", return_value=_fake_encrypted()):
+        resp_put = await _request(
+            "PUT",
+            f"/api/v1/organizations/{org_id}/ai-providers/openai",
+            db=db,
+            user=user,
+            validator=validator,
+            json={"api_key": SENTINEL_SECRET},
+        )
+    assert resp_put.status_code == expected_status
+    assert SENTINEL_SECRET not in resp_put.text
