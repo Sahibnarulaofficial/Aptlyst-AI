@@ -549,6 +549,34 @@ jobs:
           )
           PY
 
+      - name: Run PostgreSQL 16 Stage 3B.3-C-C-D ADR-006 Environment Isolation Tests (6 scenarios)
+        working-directory: apps/api
+        env:
+          REQUIRE_POSTGRES_TESTS: "1"
+          DATABASE_URL: postgresql+asyncpg://aptlyst_ci_user:aptlyst_ci_password_secure@127.0.0.1:5432/aptlyst_ci_test
+          POSTGRES_TEST_URL: postgresql+psycopg2://aptlyst_ci_user:aptlyst_ci_password_secure@127.0.0.1:5432/aptlyst_ci_test
+        run: |
+          rm -f test-results-postgres-stage3b3ccd.xml
+          python -m pytest -v tests/test_postgres_adr006_stage3b3ccd.py --junitxml=test-results-postgres-stage3b3ccd.xml
+
+      - name: Enforce zero skipped tests in PostgreSQL Stage 3B.3-C-C-D JUnit report
+        working-directory: apps/api
+        run: |
+          python - <<'PY'
+          from tests.postgres_test_guard import assert_junit_zero_skips
+
+          tests, skipped, failures, errors = assert_junit_zero_skips(
+              "test-results-postgres-stage3b3ccd.xml",
+              expected_exact_tests=6,
+              max_age_seconds=1800,
+              require_testcase_elements=True,
+          )
+          print(
+              f"Verified PostgreSQL Stage 3B.3-C-C-D JUnit gate: tests={tests}, skipped={skipped}, "
+              f"failures={failures}, errors={errors}"
+          )
+          PY
+
       - name: Run Focused Migration, Guard, Billing, and Model Regression Tests
         working-directory: apps/api
         run: |
@@ -596,8 +624,10 @@ jobs:
             tests/test_phase2b_stage1_models.py \
             tests/test_groq_provider.py \
             tests/test_stage3b2a_orchestration_safety.py \
+            tests/test_stage3b3b_provider_entitlements.py \
             tests/test_stage3b3cb_byok_encryption.py \
             tests/test_stage3b3cc_ai_providers_api.py \
+            tests/test_stage3b3ccd_adr006_accounting.py \
             --junitxml=test-results-models.xml
 
       - name: Enforce zero skipped tests in focused regression JUnit report
@@ -608,7 +638,7 @@ jobs:
 
           tests, skipped, failures, errors = assert_junit_zero_skips(
               "test-results-models.xml",
-              expected_exact_tests=1357,
+              expected_exact_tests=1394,
               max_age_seconds=1800,
               require_testcase_elements=True,
           )
@@ -667,5 +697,6 @@ jobs:
             apps/api/test-results-postgres-stage3b2b.xml
             apps/api/test-results-postgres-stage3b3cb.xml
             apps/api/test-results-postgres-stage3b3cc.xml
+            apps/api/test-results-postgres-stage3b3ccd.xml
             apps/api/test-results-models.xml
             apps/api/test-results-api-router.xml

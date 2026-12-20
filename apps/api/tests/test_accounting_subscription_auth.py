@@ -341,6 +341,7 @@ def make_subscription(
     org_id: uuid.UUID,
     status: SubscriptionStatus = SubscriptionStatus.active,
     plan_tier: str = "pro",
+    environment: str = "test",
     past_due_since: datetime | None = None,
     cancel_at_period_end: bool = False,
     canceled_at: datetime | None = None,
@@ -350,6 +351,7 @@ def make_subscription(
     return Subscription(
         id=uuid.uuid4(),
         organization_id=org_id,
+        environment=environment,
         stripe_customer_id=f"cus_{uuid.uuid4().hex[:14]}",
         stripe_subscription_id=f"sub_{uuid.uuid4().hex[:14]}",
         stripe_price_id="price_pro_test",
