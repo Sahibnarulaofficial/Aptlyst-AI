@@ -274,21 +274,20 @@ async def reserve_usage(
 
         # Select subscriptions for the organization that are eligible to authorize Pro usage.
         # Eligible statuses: active, past_due (subject to grace period evaluation).
-        # Option A Production Accounting Isolation:
+        # Strict ADR-006 Environment Isolation:
         # - In production deployments ('production', 'prod'), ONLY subscriptions with explicit
-        #   environment == 'live' are eligible (test, legacy, and unknown environments are excluded).
-        # - In non-production deployments, test-environment subscriptions are still excluded so
-        #   test subscriptions can never authorize Pro usage or cause duplicate-subscription
-        #   reconciliation failures, while preserving existing non-production test compatibility.
+        #   environment == 'live' are eligible.
+        # - In non-production deployments, ONLY subscriptions with explicit environment == 'test'
+        #   are eligible (superseding the historical non-prod '!= "test"' rule, which allowed
+        #   live/legacy/unknown subscriptions to satisfy non-production checks).
+        # - Missing, empty, legacy, unknown, or mismatched environments fail closed.
+        required_sub_env = "live" if is_prod else "test"
         eligible_statuses = (SubscriptionStatus.active, SubscriptionStatus.past_due)
         sub_where_clauses = [
             Subscription.organization_id == org_id,
             Subscription.status.in_(eligible_statuses),
+            Subscription.environment == required_sub_env,
         ]
-        if is_prod:
-            sub_where_clauses.append(Subscription.environment == "live")
-        else:
-            sub_where_clauses.append(Subscription.environment != "test")
 
         stmt_sub = (
             select(Subscription)
@@ -301,9 +300,7 @@ async def reserve_usage(
         def _is_subscription_environment_eligible(sub_obj: Subscription) -> bool:
             raw_env = getattr(sub_obj, "environment", None)
             sub_env = raw_env.strip().lower() if isinstance(raw_env, str) else ""
-            if is_prod:
-                return sub_env == "live"
-            return bool(sub_env) and sub_env != "test"
+            return sub_env == required_sub_env
 
         eligible_subs = [s for s in raw_eligible_subs if _is_subscription_environment_eligible(s)]
 
@@ -325,11 +322,10 @@ async def reserve_usage(
 
         if len(eligible_subs) == 0:
             # Check if a non-entitled subscription row exists for diagnostic reporting
-            diag_where_clauses = [Subscription.organization_id == org_id]
-            if is_prod:
-                diag_where_clauses.append(Subscription.environment == "live")
-            else:
-                diag_where_clauses.append(Subscription.environment != "test")
+            diag_where_clauses = [
+                Subscription.organization_id == org_id,
+                Subscription.environment == required_sub_env,
+            ]
 
             stmt_any = (
                 select(Subscription)
