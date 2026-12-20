@@ -86,7 +86,7 @@ def _make_subscription(
     *,
     status: SubscriptionStatus,
     plan_tier: str = "starter",
-    environment: str = "live",
+    environment: str = "test",
     now: datetime | None = None,
     end_delta: timedelta = timedelta(days=30),
     past_due_since: datetime | None = None,
@@ -476,3 +476,54 @@ def test_public_error_mapping_sanitizes_entitlement_errors() -> None:
         )
         assert "internal secret" not in msg
         assert "organization service limits" in msg
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runtime_env", "sub_env", "expected_allowed"),
+    [
+        # Production requires strictly 'live'
+        ("production", "live", True),
+        ("production", "test", False),
+        ("production", None, False),
+        ("production", "", False),
+        ("production", "legacy", False),
+        # Non-production requires strictly 'test'
+        ("test", "test", True),
+        ("test", "live", False),
+        ("test", "legacy", False),
+        ("test", "arbitrary_unknown", False),
+        ("test", None, False),
+        ("test", "   ", False),
+        # Unknown runtime environment fails closed
+        ("unknown_env", "test", False),
+    ],
+)
+async def test_resolve_entitlement_adr006_environment_matrix(
+    monkeypatch: pytest.MonkeyPatch,
+    runtime_env: str,
+    sub_env: str | None,
+    expected_allowed: bool,
+) -> None:
+    """Enforce strict ADR-006 provenance matching in resolve_organization_llm_entitlement."""
+    import app.services.llm.entitlements as ent_mod
+
+    monkeypatch.setattr(ent_mod.settings, "environment", runtime_env)
+    org_id = uuid.uuid4()
+    now = datetime.now(timezone.utc)
+    bp = _make_period(org_id, plan_tier="starter", now=now)
+    sub = _make_subscription(org_id, status=SubscriptionStatus.active, environment="placeholder", now=now)
+    sub.environment = sub_env  # type: ignore[assignment]
+    db = _EntitlementMockSession(billing_period=bp, subscriptions=[sub])
+
+    ent = await resolve_organization_llm_entitlement(
+        db,  # type: ignore[arg-type]
+        organization_id=org_id,
+        byok_config=BYOKProviderConfig(provider_name="openai", model_name="gpt-4o-mini", has_valid_key=True),
+        now=now,
+    )
+    assert ent.is_allowed is expected_allowed
+    if expected_allowed:
+        assert ent.mode == InferenceEntitlementMode.PAID_BYOK
+    else:
+        assert ent.mode == InferenceEntitlementMode.BLOCKED
