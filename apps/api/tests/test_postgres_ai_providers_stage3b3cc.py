@@ -113,7 +113,7 @@ async def _seed_paid_org(session_factory, *, org_id: uuid.UUID, user_id: uuid.UU
                 provider_customer_id=f"cust_{org_id.hex[:8]}",
                 provider_subscription_id=f"sub_{org_id.hex[:8]}",
                 merchant_account_id="ci_test_merchant",
-                environment="test",
+                environment="live",
                 plan_tier="starter",
                 status=SubscriptionStatus.active,
                 current_period_start=now - timedelta(days=1),
