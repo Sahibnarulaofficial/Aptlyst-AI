@@ -31,7 +31,7 @@ except ImportError:
 EXPECTED_REF = "ewrpmunvqdtkucyojohe"
 EXPECTED_ROLE = "postgres"
 EXPECTED_START_REV = "a1b2c3d4e5f6"
-EXPECTED_HEAD_REV = "b5c6d7e8f9a4"
+EXPECTED_HEAD_REV = "c6d7e8f9a0b5"
 EXPECTED_PENDING_CHAIN = [
     "b2c3d4e5f6a1",
     "c3d4e5f6a1b2",
@@ -46,6 +46,7 @@ EXPECTED_PENDING_CHAIN = [
     "f3a4b5c6d7e2",
     "a4b5c6d7e8f3",
     "b5c6d7e8f9a4",
+    "c6d7e8f9a0b5",
 ]
 
 ALLOWLISTED_HOST_POOLER = "aws-0-ap-southeast-2.pooler.supabase.com"
