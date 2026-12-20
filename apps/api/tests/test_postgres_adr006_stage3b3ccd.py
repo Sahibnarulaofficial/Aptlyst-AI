@@ -144,6 +144,7 @@ async def _seed_org_period_and_sub(
             visitor_message_id=msg.id,
             status=GenerationTaskStatus.pending,
             lease_token=uuid.uuid4(),
+            lease_expires_at=now + timedelta(minutes=5),
         )
         db.add(task)
         await db.commit()
