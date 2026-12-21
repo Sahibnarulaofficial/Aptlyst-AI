@@ -32,6 +32,12 @@ from app.services.llm.orchestrator import (
     OrchestratorErrorCode,
     orchestrate_assistant_reply,
 )
+from app.services.llm.provider_factory import (
+    BYOKCredentialResolutionError,
+    build_byok_provider,
+    load_active_validated_byok_credential,
+    resolve_authorized_llm_provider,
+)
 from app.services.llm.service import (
     AIGenerationResult,
     generate_and_persist_assistant_reply,
@@ -60,11 +66,15 @@ __all__ = [
     "OrchestrationResult",
     "OrchestratorErrorCode",
     "orchestrate_assistant_reply",
+    "BYOKCredentialResolutionError",
     "BYOKProviderConfig",
     "EntitlementBlockReason",
     "InferenceEntitlementMode",
     "OrganizationEntitlement",
     "TrialCreditStatus",
+    "build_byok_provider",
+    "load_active_validated_byok_credential",
+    "resolve_authorized_llm_provider",
     "resolve_organization_llm_entitlement",
     "resolve_provider_for_entitlement",
     "register_anthropic_validator",
