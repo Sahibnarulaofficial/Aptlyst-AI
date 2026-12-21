@@ -106,7 +106,8 @@ async def _seed_org_period_task(session_factory, created_orgs: list[uuid.UUID]):
                 conversation_id=conv_id,
                 visitor_message_id=msg_id,
                 billing_period_id=bp_id,
-                correlation_key=f"corr_{uuid.uuid4().hex}",
+                lease_token=uuid.uuid4(),
+                lease_expires_at=now + timedelta(minutes=5),
                 status=GenerationTaskStatus.completed,
             )
         )
@@ -164,10 +165,10 @@ def test_pg16_cache_creation_migration_downgrade_backfill_and_reupgrade() -> Non
             conn.execute(
                 text(
                     "INSERT INTO generation_task_attempts "
-                    "(id, attempt_number, lease_token, status, provider, prompt_tokens, cached_prompt_tokens, completion_tokens) "
-                    "VALUES (:id, 1, :lease, 'completed', 'groq', 100, 20, 10)"
+                    "(id, attempt_number, lease_token, status, provider, model, prompt_tokens, cached_prompt_tokens, completion_tokens) "
+                    "VALUES (:id, 1, :lease, 'completed', 'groq', 'openai/gpt-oss-120b', 100, 20, 10)"
                 ),
-                {"id": attempt_id, "lease": f"lease_{attempt_id.hex[:12]}"},
+                {"id": attempt_id, "lease": uuid.uuid4()},
             )
 
         # Re-upgrade to head (d7e8f9a0b1c6)
@@ -294,9 +295,10 @@ async def test_pg16_attempt_check_constraint_enforces_ttl_and_null_rules(pg16_se
                 id=uuid.uuid4(),
                 generation_task_id=task_id,
                 attempt_number=1,
-                lease_token=f"lease_{uuid.uuid4().hex[:12]}",
+                lease_token=uuid.uuid4(),
                 status=GenerationAttemptStatus.completed,
                 provider="test",
+                model="test-model",
                 prompt_tokens=100,
                 cached_prompt_tokens=20,
                 cache_creation_5m_prompt_tokens=50,
@@ -314,9 +316,10 @@ async def test_pg16_attempt_check_constraint_enforces_ttl_and_null_rules(pg16_se
                     id=uuid.uuid4(),
                     generation_task_id=task_id,
                     attempt_number=2,
-                    lease_token=f"lease_{uuid.uuid4().hex[:12]}",
+                    lease_token=uuid.uuid4(),
                     status=GenerationAttemptStatus.completed,
                     provider="test",
+                    model="test-model",
                     prompt_tokens=None,
                     cache_creation_5m_prompt_tokens=0,
                 )
@@ -331,9 +334,10 @@ async def test_pg16_attempt_check_constraint_enforces_ttl_and_null_rules(pg16_se
                     id=uuid.uuid4(),
                     generation_task_id=task_id,
                     attempt_number=3,
-                    lease_token=f"lease_{uuid.uuid4().hex[:12]}",
+                    lease_token=uuid.uuid4(),
                     status=GenerationAttemptStatus.completed,
                     provider="test",
+                    model="test-model",
                     prompt_tokens=100,
                     cached_prompt_tokens=40,
                     cache_creation_5m_prompt_tokens=40,
