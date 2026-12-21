@@ -516,3 +516,90 @@ async def test_anthropic_cancellation_propagates_and_no_retries_or_key_leak(capl
     assert exc_info.value.is_definite_rejection is False
     assert FAKE_KEY not in str(exc_info.value)
     assert FAKE_KEY not in caplog.text
+
+
+# =============================================================================
+# 6. Strict Content Block Handling Tests (Stage 3B.3-D-E.2-R1)
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_anthropic_multiple_valid_text_blocks_concatenated() -> None:
+    provider = AnthropicProvider(
+        api_key=FAKE_KEY,
+        model_name="claude-sonnet-4",
+        transport=_make_transport(
+            lambda r: httpx.Response(
+                200,
+                json=_valid_message_response(
+                    content=[
+                        {"type": "text", "text": "Hello "},
+                        {"type": "text", "text": "world!"},
+                    ]
+                ),
+                headers={"request-id": "req_multi_text"},
+            )
+        ),
+    )
+    resp = await provider.generate_reply(messages=[LLMMessage(role="user", content="Hi")])
+    assert resp.content == "Hello world!"
+    assert resp.request_id == "req_multi_text"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_content",
+    [
+        # Text mixed with tool_use block
+        [
+            {"type": "text", "text": "Let me check."},
+            {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"secret": FAKE_KEY}},
+        ],
+        # Text mixed with thinking block
+        [
+            {"type": "thinking", "thinking": f"internal {FAKE_KEY}"},
+            {"type": "text", "text": "Final answer."},
+        ],
+        # Unsupported block only
+        [{"type": "tool_use", "id": "toolu_2", "name": "calc", "input": {}}],
+        # Unknown block type
+        [{"type": "mystery_block", "data": f"raw {FAKE_KEY}"}],
+        # Non-object block
+        ["plain string block"],
+        # Missing text field
+        [{"type": "text"}],
+        # Non-string text field
+        [{"type": "text", "text": 12345}],
+        # Empty content list
+        [],
+        # Missing block type
+        [{"text": "untyped block"}],
+    ],
+)
+async def test_anthropic_rejects_unsupported_mixed_and_malformed_content_blocks(
+    bad_content: list[Any],
+) -> None:
+    provider = AnthropicProvider(
+        api_key=FAKE_KEY,
+        model_name="claude-sonnet-4",
+        transport=_make_transport(
+            lambda r: httpx.Response(
+                200,
+                json=_valid_message_response(content=bad_content),
+                headers={"request-id": "req_content_err_42"},
+            )
+        ),
+    )
+    with pytest.raises(ClassifiedProviderError) as exc_info:
+        await provider.generate_reply(messages=[LLMMessage(role="user", content="Hello")])
+    err = exc_info.value
+    assert err.category == ProviderErrorCategory.MALFORMED_RESPONSE
+    assert err.status_code == 200
+    assert err.is_definite_rejection is False
+    assert err.request_id == "req_content_err_42"
+    assert isinstance(err.latency_ms, int)
+    assert err.latency_ms >= 0
+    assert FAKE_KEY not in str(err)
+    assert "Let me check." not in str(err)
+    assert "Final answer." not in str(err)
+    assert "mystery_block" not in str(err)

@@ -260,7 +260,8 @@ class AnthropicProvider(BaseLLMProvider):
                 latency_ms=latency_ms,
             )
 
-        # 5. Content blocks (must contain at least one valid text block)
+        # 5. Content blocks (fail closed: every block must be a valid 'text' block;
+        # never silently discard unsupported or mixed content blocks)
         content_blocks = response_json.get("content")
         if not isinstance(content_blocks, list) or len(content_blocks) == 0:
             raise _malformed_response_error(
@@ -277,15 +278,21 @@ class AnthropicProvider(BaseLLMProvider):
                     request_id=request_id,
                     latency_ms=latency_ms,
                 )
-            if block.get("type") == "text":
-                block_text = block.get("text")
-                if not isinstance(block_text, str):
-                    raise _malformed_response_error(
-                        "Anthropic text content block is missing valid string 'text'; outcome is ambiguous.",
-                        request_id=request_id,
-                        latency_ms=latency_ms,
-                    )
-                text_chunks.append(block_text)
+            block_type = block.get("type")
+            if not isinstance(block_type, str) or block_type != "text":
+                raise _malformed_response_error(
+                    "Anthropic response contains an unsupported content block type; outcome is ambiguous.",
+                    request_id=request_id,
+                    latency_ms=latency_ms,
+                )
+            block_text = block.get("text")
+            if not isinstance(block_text, str):
+                raise _malformed_response_error(
+                    "Anthropic text content block is missing valid string 'text'; outcome is ambiguous.",
+                    request_id=request_id,
+                    latency_ms=latency_ms,
+                )
+            text_chunks.append(block_text)
 
         if not text_chunks:
             raise _malformed_response_error(
