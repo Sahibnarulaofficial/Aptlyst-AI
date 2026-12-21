@@ -163,6 +163,8 @@ class ModelPricing:
     max_input_tokens: int
     max_output_tokens: int
     cached_input_rate_micros_per_million: int | None = None
+    cache_creation_5m_rate_micros_per_million: int | None = None
+    cache_creation_1h_rate_micros_per_million: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.model_name, str) or not self.model_name.strip():
@@ -175,6 +177,16 @@ class ModelPricing:
             validate_rate(
                 self.cached_input_rate_micros_per_million,
                 "cached_input_rate_micros_per_million",
+            )
+        if self.cache_creation_5m_rate_micros_per_million is not None:
+            validate_rate(
+                self.cache_creation_5m_rate_micros_per_million,
+                "cache_creation_5m_rate_micros_per_million",
+            )
+        if self.cache_creation_1h_rate_micros_per_million is not None:
+            validate_rate(
+                self.cache_creation_1h_rate_micros_per_million,
+                "cache_creation_1h_rate_micros_per_million",
             )
         validate_rate(self.output_rate_micros_per_million, "output_rate_micros_per_million")
 
@@ -201,6 +213,24 @@ class ModelPricing:
             if max_cached_in_cost + max_out_cost > MAX_MICROS_LIMIT:
                 raise PricingOverflowError(
                     f"Configured cached rate and ceilings for model '{self.model_name}' exceed maximum turn cost capacity"
+                )
+        if self.cache_creation_5m_rate_micros_per_million is not None:
+            max_c5m_cost = calculate_token_cost_micros(
+                self.max_input_tokens,
+                self.cache_creation_5m_rate_micros_per_million,
+            )
+            if max_c5m_cost + max_out_cost > MAX_MICROS_LIMIT:
+                raise PricingOverflowError(
+                    f"Configured 5m cache-creation rate and ceilings for model '{self.model_name}' exceed maximum turn cost capacity"
+                )
+        if self.cache_creation_1h_rate_micros_per_million is not None:
+            max_c1h_cost = calculate_token_cost_micros(
+                self.max_input_tokens,
+                self.cache_creation_1h_rate_micros_per_million,
+            )
+            if max_c1h_cost + max_out_cost > MAX_MICROS_LIMIT:
+                raise PricingOverflowError(
+                    f"Configured 1h cache-creation rate and ceilings for model '{self.model_name}' exceed maximum turn cost capacity"
                 )
 
     @property
@@ -238,19 +268,32 @@ class TurnCostEstimate:
     output_cost_micros: int
     total_cost_micros: int
     cached_prompt_tokens: int = 0
+    cache_creation_5m_prompt_tokens: int = 0
+    cache_creation_1h_prompt_tokens: int = 0
 
     def __post_init__(self) -> None:
         validate_token_count(self.prompt_tokens, "prompt_tokens")
         validate_token_count(self.cached_prompt_tokens, "cached_prompt_tokens")
+        validate_token_count(
+            self.cache_creation_5m_prompt_tokens, "cache_creation_5m_prompt_tokens"
+        )
+        validate_token_count(
+            self.cache_creation_1h_prompt_tokens, "cache_creation_1h_prompt_tokens"
+        )
         validate_token_count(self.completion_tokens, "completion_tokens")
         validate_token_count(self.total_tokens, "total_tokens")
         validate_rate(self.input_cost_micros, "input_cost_micros")
         validate_rate(self.output_cost_micros, "output_cost_micros")
         validate_rate(self.total_cost_micros, "total_cost_micros")
 
-        if self.cached_prompt_tokens > self.prompt_tokens:
+        total_cache_tokens = (
+            self.cached_prompt_tokens
+            + self.cache_creation_5m_prompt_tokens
+            + self.cache_creation_1h_prompt_tokens
+        )
+        if total_cache_tokens > self.prompt_tokens:
             raise ValueError(
-                f"cached_prompt_tokens ({self.cached_prompt_tokens}) cannot exceed "
+                f"Combined cache tokens ({total_cache_tokens}) cannot exceed "
                 f"prompt_tokens ({self.prompt_tokens})"
             )
         if self.total_tokens != self.prompt_tokens + self.completion_tokens:
@@ -271,15 +314,19 @@ def calculate_turn_cost(
     completion_tokens: int,
     enforce_limits: bool = False,
     cached_prompt_tokens: int = 0,
+    cache_creation_5m_prompt_tokens: int = 0,
+    cache_creation_1h_prompt_tokens: int = 0,
 ) -> TurnCostEstimate:
     """Calculate input, output, and total costs for a turn in micro-dollars.
 
     Args:
         pricing: ModelPricing configuration specifying rates and ceilings.
-        prompt_tokens: Number of prompt (input) tokens consumed (including cached).
+        prompt_tokens: Number of prompt (input) tokens consumed (including cached and cache writes).
         completion_tokens: Number of completion (output) tokens generated.
         enforce_limits: If True, raises TurnTokenLimitExceededError if token counts exceed ceilings.
-        cached_prompt_tokens: Subset of prompt_tokens served from provider prompt cache.
+        cached_prompt_tokens: Subset of prompt_tokens served from provider prompt cache (reads only).
+        cache_creation_5m_prompt_tokens: Subset of prompt_tokens written to 5-minute ephemeral cache.
+        cache_creation_1h_prompt_tokens: Subset of prompt_tokens written to 1-hour ephemeral cache.
 
     Returns:
         TurnCostEstimate: Detailed token counts and micro-dollar costs.
@@ -289,11 +336,18 @@ def calculate_turn_cost(
 
     p_tokens = validate_token_count(prompt_tokens, "prompt_tokens")
     cached_p_tokens = validate_token_count(cached_prompt_tokens, "cached_prompt_tokens")
+    c5m_p_tokens = validate_token_count(
+        cache_creation_5m_prompt_tokens, "cache_creation_5m_prompt_tokens"
+    )
+    c1h_p_tokens = validate_token_count(
+        cache_creation_1h_prompt_tokens, "cache_creation_1h_prompt_tokens"
+    )
     c_tokens = validate_token_count(completion_tokens, "completion_tokens")
 
-    if cached_p_tokens > p_tokens:
+    total_cache_tokens = cached_p_tokens + c5m_p_tokens + c1h_p_tokens
+    if total_cache_tokens > p_tokens:
         raise InvalidTokenCountError(
-            f"cached_prompt_tokens ({cached_p_tokens}) cannot exceed prompt_tokens ({p_tokens})"
+            f"Combined cache tokens ({total_cache_tokens}) cannot exceed prompt_tokens ({p_tokens})"
         )
 
     if enforce_limits:
@@ -308,7 +362,18 @@ def calculate_turn_cost(
                 f"({pricing.max_output_tokens}) for model '{pricing.model_name}'"
             )
 
-    uncached_p_tokens = p_tokens - cached_p_tokens
+    if c5m_p_tokens > 0 and pricing.cache_creation_5m_rate_micros_per_million is None:
+        raise InvalidPricingRateError(
+            f"cache_creation_5m_rate_micros_per_million is not configured for model '{pricing.model_name}' "
+            f"but cache_creation_5m_prompt_tokens={c5m_p_tokens}"
+        )
+    if c1h_p_tokens > 0 and pricing.cache_creation_1h_rate_micros_per_million is None:
+        raise InvalidPricingRateError(
+            f"cache_creation_1h_rate_micros_per_million is not configured for model '{pricing.model_name}' "
+            f"but cache_creation_1h_prompt_tokens={c1h_p_tokens}"
+        )
+
+    uncached_p_tokens = p_tokens - total_cache_tokens
     cached_rate = (
         pricing.cached_input_rate_micros_per_million
         if pricing.cached_input_rate_micros_per_million is not None
@@ -317,7 +382,17 @@ def calculate_turn_cost(
 
     uncached_input_cost = calculate_token_cost_micros(uncached_p_tokens, pricing.input_rate_micros_per_million)
     cached_input_cost = calculate_token_cost_micros(cached_p_tokens, cached_rate)
-    input_cost = uncached_input_cost + cached_input_cost
+    cache_creation_5m_cost = (
+        calculate_token_cost_micros(c5m_p_tokens, pricing.cache_creation_5m_rate_micros_per_million)
+        if c5m_p_tokens > 0 and pricing.cache_creation_5m_rate_micros_per_million is not None
+        else 0
+    )
+    cache_creation_1h_cost = (
+        calculate_token_cost_micros(c1h_p_tokens, pricing.cache_creation_1h_rate_micros_per_million)
+        if c1h_p_tokens > 0 and pricing.cache_creation_1h_rate_micros_per_million is not None
+        else 0
+    )
+    input_cost = uncached_input_cost + cached_input_cost + cache_creation_5m_cost + cache_creation_1h_cost
     output_cost = calculate_token_cost_micros(c_tokens, pricing.output_rate_micros_per_million)
     total_cost = input_cost + output_cost
 
@@ -338,6 +413,8 @@ def calculate_turn_cost(
         output_cost_micros=output_cost,
         total_cost_micros=total_cost,
         cached_prompt_tokens=cached_p_tokens,
+        cache_creation_5m_prompt_tokens=c5m_p_tokens,
+        cache_creation_1h_prompt_tokens=c1h_p_tokens,
     )
 
 

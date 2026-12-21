@@ -2,7 +2,7 @@
 
 from abc import ABC, abstractmethod
 from typing import Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class LLMError(Exception):
@@ -50,12 +50,51 @@ class LLMMessage(BaseModel):
 
 
 class LLMUsage(BaseModel):
-    """Token usage metadata for an LLM completion."""
+    """Token usage metadata for an LLM completion.
+
+    Cache token semantics:
+    - ``cached_prompt_tokens``: Cache reads only (subset of ``prompt_tokens``).
+    - ``cache_creation_5m_prompt_tokens``: Five-minute ephemeral cache writes (subset of ``prompt_tokens``).
+    - ``cache_creation_1h_prompt_tokens``: One-hour ephemeral cache writes (subset of ``prompt_tokens``).
+    Uncached input tokens equal ``prompt_tokens - cached_prompt_tokens - cache_creation_5m_prompt_tokens - cache_creation_1h_prompt_tokens``.
+    """
 
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
     cached_prompt_tokens: int = 0
+    cache_creation_5m_prompt_tokens: int = 0
+    cache_creation_1h_prompt_tokens: int = 0
+
+    @field_validator(
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "cached_prompt_tokens",
+        "cache_creation_5m_prompt_tokens",
+        "cache_creation_1h_prompt_tokens",
+        mode="before",
+    )
+    @classmethod
+    def _validate_strict_non_negative_int(cls, v: object) -> int:
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise ValueError("Token count must be a non-negative integer (booleans are not allowed)")
+        if v < 0:
+            raise ValueError(f"Token count must be non-negative, got {v}")
+        return v
+
+    @model_validator(mode="after")
+    def _validate_cache_sum_within_prompt(self) -> "LLMUsage":
+        total_cached = (
+            self.cached_prompt_tokens
+            + self.cache_creation_5m_prompt_tokens
+            + self.cache_creation_1h_prompt_tokens
+        )
+        if total_cached > self.prompt_tokens:
+            raise ValueError(
+                f"Combined cache tokens ({total_cached}) cannot exceed prompt_tokens ({self.prompt_tokens})"
+            )
+        return self
 
 
 class LLMResponse(BaseModel):
