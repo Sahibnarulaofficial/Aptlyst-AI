@@ -660,6 +660,7 @@ jobs:
             tests/test_stage3b3dc_openai_provider.py \
             tests/test_stage3b3dd_gemini_provider.py \
             tests/test_stage3b3de1_anthropic_cache_accounting.py \
+            tests/test_stage3b3de2_anthropic_provider.py \
             --junitxml=test-results-models.xml
 
       - name: Enforce zero skipped tests in focused regression JUnit report
@@ -670,7 +671,7 @@ jobs:
 
           tests, skipped, failures, errors = assert_junit_zero_skips(
               "test-results-models.xml",
-              expected_exact_tests=1515,
+              expected_exact_tests=1557,
               max_age_seconds=1800,
               require_testcase_elements=True,
           )

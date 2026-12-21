@@ -1,5 +1,10 @@
 """LLM services package."""
 
+from app.services.llm.anthropic import (
+    AnthropicKeyValidator,
+    AnthropicProvider,
+    register_anthropic_validator,
+)
 from app.services.llm.base import (
     BaseLLMProvider,
     LLMConfigurationError,
@@ -35,6 +40,8 @@ from app.services.llm.service import (
 )
 
 __all__ = [
+    "AnthropicKeyValidator",
+    "AnthropicProvider",
     "BaseLLMProvider",
     "GroqProvider",
     "LLMConfigurationError",
@@ -60,4 +67,5 @@ __all__ = [
     "TrialCreditStatus",
     "resolve_organization_llm_entitlement",
     "resolve_provider_for_entitlement",
+    "register_anthropic_validator",
 ]
