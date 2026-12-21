@@ -603,3 +603,68 @@ async def test_anthropic_rejects_unsupported_mixed_and_malformed_content_blocks(
     assert "Let me check." not in str(err)
     assert "Final answer." not in str(err)
     assert "mystery_block" not in str(err)
+
+
+# =============================================================================
+# 7. Empty & Whitespace-Only Text Block Hardening (Stage 3B.3-D-E.2-R2)
+# =============================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_content",
+    [
+        # Empty text block
+        [{"type": "text", "text": ""}],
+        # Whitespace-only text block
+        [{"type": "text", "text": "   "}],
+        # Tabs and newlines only
+        [{"type": "text", "text": "\t\n\r\n  "}],
+        # Multiple text blocks where one is empty
+        [{"type": "text", "text": "Hello"}, {"type": "text", "text": ""}],
+    ],
+)
+async def test_anthropic_rejects_empty_and_whitespace_only_text_blocks(
+    bad_content: list[Any],
+) -> None:
+    provider = AnthropicProvider(
+        api_key=FAKE_KEY,
+        model_name="claude-sonnet-4",
+        transport=_make_transport(
+            lambda r: httpx.Response(
+                200,
+                json=_valid_message_response(content=bad_content),
+                headers={"request-id": "req_empty_text_99"},
+            )
+        ),
+    )
+    with pytest.raises(ClassifiedProviderError) as exc_info:
+        await provider.generate_reply(messages=[LLMMessage(role="user", content="Hello")])
+    err = exc_info.value
+    assert err.category == ProviderErrorCategory.MALFORMED_RESPONSE
+    assert err.status_code == 200
+    assert err.is_definite_rejection is False
+    assert err.request_id == "req_empty_text_99"
+    assert isinstance(err.latency_ms, int)
+    assert err.latency_ms >= 0
+    assert FAKE_KEY not in str(err)
+    assert "Hello" not in str(err)
+
+
+@pytest.mark.asyncio
+async def test_anthropic_preserves_leading_and_trailing_whitespace_on_valid_text() -> None:
+    original = "  Hello world!\n  "
+    provider = AnthropicProvider(
+        api_key=FAKE_KEY,
+        model_name="claude-sonnet-4",
+        transport=_make_transport(
+            lambda r: httpx.Response(
+                200,
+                json=_valid_message_response(content=[{"type": "text", "text": original}]),
+                headers={"request-id": "req_ws_preserve"},
+            )
+        ),
+    )
+    resp = await provider.generate_reply(messages=[LLMMessage(role="user", content="Hi")])
+    assert resp.content == original
+    assert resp.request_id == "req_ws_preserve"

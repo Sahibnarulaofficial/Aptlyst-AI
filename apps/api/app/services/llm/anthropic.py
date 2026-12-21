@@ -292,6 +292,12 @@ class AnthropicProvider(BaseLLMProvider):
                     request_id=request_id,
                     latency_ms=latency_ms,
                 )
+            if not block_text.strip():
+                raise _malformed_response_error(
+                    "Anthropic text content block is empty or whitespace-only; outcome is ambiguous.",
+                    request_id=request_id,
+                    latency_ms=latency_ms,
+                )
             text_chunks.append(block_text)
 
         if not text_chunks:
