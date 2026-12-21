@@ -77,6 +77,7 @@ from app.services.llm.entitlements import (
     resolve_organization_llm_entitlement,
     resolve_provider_for_entitlement,
 )
+from app.services.llm.provider_factory import resolve_authorized_llm_provider
 from app.services.llm.context import (
     PROVIDER_OVERHEAD_SAFETY_MARGIN_TOKENS,
     ContextBudgetExceededError,
@@ -418,10 +419,20 @@ async def orchestrate_assistant_reply(
                 )
         elif settings.llm_provider.strip().lower() != "mock":
             try:
-                resolved_entitled_provider = resolve_provider_for_entitlement(
-                    entitlement,
-                    byok_provider_factory=byok_provider_factory,
-                )
+                if (
+                    entitlement.mode == InferenceEntitlementMode.PAID_BYOK
+                    and byok_provider_factory is None
+                ):
+                    resolved_entitled_provider = await resolve_authorized_llm_provider(
+                        db,
+                        entitlement=entitlement,
+                        expected_organization_id=chatbot.organization_id,
+                    )
+                else:
+                    resolved_entitled_provider = resolve_provider_for_entitlement(
+                        entitlement,
+                        byok_provider_factory=byok_provider_factory,
+                    )
             except LLMConfigurationError as cfg_exc:
                 err_code = (
                     OrchestratorErrorCode.BYOK_NOT_CONFIGURED

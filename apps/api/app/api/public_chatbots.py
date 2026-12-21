@@ -134,12 +134,14 @@ async def _execute_orchestrated_generation(
             generation_error=None,
         )
 
+    is_live_mode = settings.llm_provider.strip().lower() not in ("mock", "disabled")
     try:
         orch_result = await orchestrate_assistant_reply(
             db=db,
             chatbot=chatbot,
             conversation_id=conversation_id,
             visitor_message=visitor_message,
+            expected_tenant_org_id=chatbot.organization_id if is_live_mode else None,
         )
     except Exception as exc:
         logger.exception(
