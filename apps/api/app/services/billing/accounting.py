@@ -539,6 +539,8 @@ async def settle_reservation(
     pricing: ModelPricing | None = None,
     prompt_tokens: int | None = None,
     cached_prompt_tokens: int | None = None,
+    cache_creation_5m_prompt_tokens: int | None = None,
+    cache_creation_1h_prompt_tokens: int | None = None,
     completion_tokens: int | None = None,
     provider: str | None = None,
     model: str | None = None,
@@ -585,25 +587,46 @@ async def settle_reservation(
 
         p_tokens: int | None = None
         cached_p_tokens: int | None = None
+        c5m_p_tokens: int | None = None
+        c1h_p_tokens: int | None = None
         c_tokens: int | None = None
         if prompt_tokens is not None:
             p_tokens = validate_token_count(prompt_tokens, "prompt_tokens")
         if cached_prompt_tokens is not None:
             cached_p_tokens = validate_token_count(cached_prompt_tokens, "cached_prompt_tokens")
+        if cache_creation_5m_prompt_tokens is not None:
+            c5m_p_tokens = validate_token_count(
+                cache_creation_5m_prompt_tokens, "cache_creation_5m_prompt_tokens"
+            )
+        if cache_creation_1h_prompt_tokens is not None:
+            c1h_p_tokens = validate_token_count(
+                cache_creation_1h_prompt_tokens, "cache_creation_1h_prompt_tokens"
+            )
         if completion_tokens is not None:
             c_tokens = validate_token_count(completion_tokens, "completion_tokens")
 
-        if cached_p_tokens is not None and p_tokens is None:
+        if (
+            cached_p_tokens is not None
+            or c5m_p_tokens is not None
+            or c1h_p_tokens is not None
+        ) and p_tokens is None:
             return SettlementResult(
                 success=False,
                 error_code=AccountingErrorCode.INVALID_INPUT,
-                message="prompt_tokens must be provided when cached_prompt_tokens is specified",
+                message=(
+                    "prompt_tokens must be provided when cached_prompt_tokens, "
+                    "cache_creation_5m_prompt_tokens, or cache_creation_1h_prompt_tokens is specified"
+                ),
             )
-        if cached_p_tokens is not None and p_tokens is not None and cached_p_tokens > p_tokens:
+        total_cache_tokens = (cached_p_tokens or 0) + (c5m_p_tokens or 0) + (c1h_p_tokens or 0)
+        if p_tokens is not None and total_cache_tokens > p_tokens:
             return SettlementResult(
                 success=False,
                 error_code=AccountingErrorCode.INVALID_INPUT,
-                message=f"cached_prompt_tokens ({cached_p_tokens}) cannot exceed prompt_tokens ({p_tokens})",
+                message=(
+                    f"Combined cache tokens ({total_cache_tokens}) cannot exceed "
+                    f"prompt_tokens ({p_tokens})"
+                ),
             )
 
         if p_tokens is not None and p_tokens > a_tokens:
@@ -720,6 +743,14 @@ async def settle_reservation(
                     (p_tokens is not None and existing_log.prompt_tokens != p_tokens)
                     or (c_tokens is not None and existing_log.completion_tokens != c_tokens)
                     or (cached_p_tokens is not None and existing_log.cached_prompt_tokens != cached_p_tokens)
+                    or (
+                        c5m_p_tokens is not None
+                        and existing_log.cache_creation_5m_prompt_tokens != c5m_p_tokens
+                    )
+                    or (
+                        c1h_p_tokens is not None
+                        and existing_log.cache_creation_1h_prompt_tokens != c1h_p_tokens
+                    )
                 ):
                     return SettlementResult(
                         success=False,
@@ -729,9 +760,13 @@ async def settle_reservation(
                         details={
                             "settled_prompt_tokens": existing_log.prompt_tokens,
                             "settled_cached_prompt_tokens": existing_log.cached_prompt_tokens,
+                            "settled_cache_creation_5m_prompt_tokens": existing_log.cache_creation_5m_prompt_tokens,
+                            "settled_cache_creation_1h_prompt_tokens": existing_log.cache_creation_1h_prompt_tokens,
                             "settled_completion_tokens": existing_log.completion_tokens,
                             "attempted_prompt_tokens": p_tokens,
                             "attempted_cached_prompt_tokens": cached_p_tokens,
+                            "attempted_cache_creation_5m_prompt_tokens": c5m_p_tokens,
+                            "attempted_cache_creation_1h_prompt_tokens": c1h_p_tokens,
                             "attempted_completion_tokens": c_tokens,
                         },
                     )
@@ -930,6 +965,8 @@ async def settle_reservation(
             pricing_version=v_name,
             prompt_tokens=prompt_cnt,
             cached_prompt_tokens=cached_p_tokens if cached_p_tokens is not None else 0,
+            cache_creation_5m_prompt_tokens=c5m_p_tokens if c5m_p_tokens is not None else 0,
+            cache_creation_1h_prompt_tokens=c1h_p_tokens if c1h_p_tokens is not None else 0,
             completion_tokens=comp_cnt,
             total_tokens=a_tokens,
             cost_micros=a_cost,

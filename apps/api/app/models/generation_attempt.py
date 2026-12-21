@@ -105,6 +105,14 @@ class GenerationTaskAttempt(Base):
         Integer,
         nullable=True,
     )
+    cache_creation_5m_prompt_tokens: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+    )
+    cache_creation_1h_prompt_tokens: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+    )
     completion_tokens: Mapped[int | None] = mapped_column(
         Integer,
         nullable=True,
@@ -166,7 +174,14 @@ class GenerationTaskAttempt(Base):
             "(completion_tokens IS NULL OR completion_tokens >= 0) AND "
             "(cost_micros IS NULL OR cost_micros >= 0) AND "
             "(latency_ms IS NULL OR latency_ms >= 0) AND "
-            "(cached_prompt_tokens IS NULL OR (prompt_tokens IS NOT NULL AND cached_prompt_tokens >= 0 AND cached_prompt_tokens <= prompt_tokens))",
+            "(cached_prompt_tokens IS NULL OR (prompt_tokens IS NOT NULL AND cached_prompt_tokens >= 0)) AND "
+            "(cache_creation_5m_prompt_tokens IS NULL OR (prompt_tokens IS NOT NULL AND cache_creation_5m_prompt_tokens >= 0)) AND "
+            "(cache_creation_1h_prompt_tokens IS NULL OR (prompt_tokens IS NOT NULL AND cache_creation_1h_prompt_tokens >= 0)) AND "
+            "(prompt_tokens IS NULL OR ("
+            "COALESCE(cached_prompt_tokens, 0) + "
+            "COALESCE(cache_creation_5m_prompt_tokens, 0) + "
+            "COALESCE(cache_creation_1h_prompt_tokens, 0)"
+            ") <= prompt_tokens)",
             name="ck_attempt_tokens_cost",
         ),
         CheckConstraint("attempt_number > 0", name="ck_attempt_number_positive"),

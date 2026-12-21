@@ -922,6 +922,8 @@ async def orchestrate_assistant_reply(
 
         p_tokens = llm_response.usage.prompt_tokens
         cached_p_tokens = llm_response.usage.cached_prompt_tokens
+        c5m_p_tokens = llm_response.usage.cache_creation_5m_prompt_tokens
+        c1h_p_tokens = llm_response.usage.cache_creation_1h_prompt_tokens
         c_tokens = llm_response.usage.completion_tokens
         total_tokens = p_tokens + c_tokens
 
@@ -930,6 +932,8 @@ async def orchestrate_assistant_reply(
             prompt_tokens=p_tokens,
             completion_tokens=c_tokens,
             cached_prompt_tokens=cached_p_tokens,
+            cache_creation_5m_prompt_tokens=c5m_p_tokens,
+            cache_creation_1h_prompt_tokens=c1h_p_tokens,
         )
         actual_cost_micros = cost_estimate.total_cost_micros
 
@@ -966,6 +970,8 @@ async def orchestrate_assistant_reply(
             actual_cost_micros=actual_cost_micros,
             prompt_tokens=p_tokens,
             cached_prompt_tokens=cached_p_tokens,
+            cache_creation_5m_prompt_tokens=c5m_p_tokens,
+            cache_creation_1h_prompt_tokens=c1h_p_tokens,
             completion_tokens=c_tokens,
             pricing=resolved_pricing,
             provider=resolved_provider_name,
@@ -984,6 +990,8 @@ async def orchestrate_assistant_reply(
             attempt2.response_content = llm_response.content
             attempt2.prompt_tokens = p_tokens
             attempt2.cached_prompt_tokens = cached_p_tokens
+            attempt2.cache_creation_5m_prompt_tokens = c5m_p_tokens
+            attempt2.cache_creation_1h_prompt_tokens = c1h_p_tokens
             attempt2.completion_tokens = c_tokens
             attempt2.cost_micros = actual_cost_micros
             attempt2.latency_ms = response_latency_ms
@@ -1007,6 +1015,8 @@ async def orchestrate_assistant_reply(
         attempt2.response_content = llm_response.content
         attempt2.prompt_tokens = p_tokens
         attempt2.cached_prompt_tokens = cached_p_tokens
+        attempt2.cache_creation_5m_prompt_tokens = c5m_p_tokens
+        attempt2.cache_creation_1h_prompt_tokens = c1h_p_tokens
         attempt2.completion_tokens = c_tokens
         attempt2.cost_micros = actual_cost_micros
         attempt2.latency_ms = response_latency_ms
@@ -1095,6 +1105,12 @@ async def orchestrate_assistant_reply(
                 a_rec.response_content = llm_response.content
                 a_rec.prompt_tokens = getattr(llm_response.usage, "prompt_tokens", 0)
                 a_rec.cached_prompt_tokens = getattr(llm_response.usage, "cached_prompt_tokens", 0)
+                a_rec.cache_creation_5m_prompt_tokens = getattr(
+                    llm_response.usage, "cache_creation_5m_prompt_tokens", 0
+                )
+                a_rec.cache_creation_1h_prompt_tokens = getattr(
+                    llm_response.usage, "cache_creation_1h_prompt_tokens", 0
+                )
                 a_rec.completion_tokens = getattr(llm_response.usage, "completion_tokens", 0)
                 a_rec.cost_micros = actual_cost_micros
                 a_rec.latency_ms = max(0, getattr(llm_response, "latency_ms", 0))
