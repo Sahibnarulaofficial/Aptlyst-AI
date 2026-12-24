@@ -282,3 +282,102 @@ async def test_production_with_global_mock_blocks_entitlement_failure(monkeypatc
     assert res.status == GenerationStatus.failed
     assert res.error_code == OrchestratorErrorCode.TRIAL_CREDITS_EXHAUSTED
     mock_resolver.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("global_provider", ["mock", "disabled"])
+async def test_production_unconditionally_blocks_injected_provider_without_entitlement_args(
+    monkeypatch,
+    global_provider: str,
+) -> None:
+    """Production rejects direct provider injection BEFORE optional entitlement checks or disabled skip."""
+    monkeypatch.setattr(settings, "environment", "production")
+    monkeypatch.setattr(settings, "llm_provider", global_provider)
+    org_id, conv_id, chatbot, visitor_msg, _ = _make_ctx()
+
+    # Omit all optional entitlement args (expected_tenant_org_id, byok_config, etc.)
+    res = await orchestrate_assistant_reply(
+        _FakeDb([None]),  # type: ignore[arg-type]
+        chatbot=chatbot,  # type: ignore[arg-type]
+        conversation_id=conv_id,
+        visitor_message=visitor_msg,  # type: ignore[arg-type]
+        provider=MockLLMProvider(model_name="mock-gpt-4o-mini", allow_in_production=True),
+    )
+
+    assert res.status == GenerationStatus.failed
+    assert res.error_code == OrchestratorErrorCode.PROVIDER_ENTITLEMENT_BLOCKED
+    assert "Direct provider injection is not permitted in production" in (res.error_message or "")
+
+
+@pytest.mark.asyncio
+async def test_production_trial_groq_reaches_actual_dispatch_boundary(monkeypatch) -> None:
+    """End-to-end dispatch proof: production + global mock + invalid global model dispatches Groq."""
+    from tests.test_stage3b3b_provider_entitlements import _create_test_environment
+    from app.models.conversation import Message, MessageSenderType
+    from app.services.llm.base import LLMResponse, LLMUsage
+
+    monkeypatch.setattr(settings, "environment", "production")
+    monkeypatch.setattr(settings, "llm_provider", "mock")
+    monkeypatch.setattr(settings, "llm_model", "nonexistent-global-mock-model")
+    monkeypatch.setattr(settings, "llm_max_context_messages", 10)
+    monkeypatch.setattr(settings, "llm_temperature", 0.7)
+    monkeypatch.setattr(settings, "llm_max_output_tokens", 500)
+    monkeypatch.setattr(settings, "llm_timeout_seconds", 10.0)
+
+    bot, conv, bp, db, _ = _create_test_environment()
+    msg = Message(
+        id=uuid.uuid4(),
+        conversation_id=conv.id,
+        sender_type=MessageSenderType.visitor,
+        content="Hello actual Groq dispatch",
+    )
+    db.messages[msg.id] = msg
+
+    ent = OrganizationEntitlement(
+        mode=InferenceEntitlementMode.TRIAL_GROQ,
+        organization_id=bot.organization_id,
+        permitted_providers=frozenset({"groq"}),
+        is_trial=True,
+    )
+    groq_instance = GroqProvider(api_key="gsk-test-dispatch-proof", model_name="openai/gpt-oss-120b")
+    dispatch_calls: list[dict] = []
+
+    async def fake_generate_reply(self, **kwargs):
+        dispatch_calls.append({"instance": self, "model": self.model_name, "kwargs": kwargs})
+        return LLMResponse(
+            content="Verified Groq reply",
+            model="openai/gpt-oss-120b",
+            usage=LLMUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+            finish_reason="stop",
+            latency_ms=42,
+            request_id="req_groq_proof",
+        )
+
+    mock_global = AsyncMock(side_effect=AssertionError("get_llm_provider must never be called in production"))
+    with (
+        patch(
+            "app.services.llm.orchestrator.resolve_organization_llm_entitlement",
+            new=AsyncMock(return_value=ent),
+        ),
+        patch(
+            "app.services.llm.orchestrator.resolve_provider_for_entitlement",
+            return_value=groq_instance,
+        ),
+        patch.object(GroqProvider, "generate_reply", fake_generate_reply),
+        patch("app.services.llm.orchestrator.get_llm_provider", new=mock_global),
+    ):
+        res = await orchestrate_assistant_reply(
+            db,
+            chatbot=bot,
+            conversation_id=conv.id,
+            visitor_message=msg,
+            expected_tenant_org_id=bot.organization_id,
+        )
+
+    assert res.status == GenerationStatus.completed
+    assert res.reply_message is not None
+    assert res.reply_message.content == "Verified Groq reply"
+    assert len(dispatch_calls) == 1
+    assert dispatch_calls[0]["instance"] is groq_instance
+    assert dispatch_calls[0]["model"] == "openai/gpt-oss-120b"
+    mock_global.assert_not_called()

@@ -305,6 +305,16 @@ async def orchestrate_assistant_reply(
             is_idempotent_replay=True,
         )
 
+    # 1b. Unconditional Production Boundary: never allow direct provider injection in production,
+    # regardless of global settings.llm_provider (mock/disabled/groq) or optional entitlement args.
+    is_prod_env = (getattr(settings, "environment", "") or "").strip().lower() == "production"
+    if is_prod_env and provider is not None:
+        return OrchestrationResult(
+            status=GenerationStatus.failed,
+            error_code=OrchestratorErrorCode.PROVIDER_ENTITLEMENT_BLOCKED,
+            error_message="Direct provider injection is not permitted in production.",
+        )
+
     # 2. Provider Disabled Safeguard
     if settings.llm_provider.strip().lower() == "disabled":
         return OrchestrationResult(
@@ -339,8 +349,10 @@ async def orchestrate_assistant_reply(
             byok_provider_factory,
         )
     )
-    enforce_entitlements = explicit_entitlement_check or (
-        provider is None and settings.llm_provider.strip().lower() not in ("mock", "disabled")
+    enforce_entitlements = (
+        is_prod_env
+        or explicit_entitlement_check
+        or (provider is None and settings.llm_provider.strip().lower() not in ("mock", "disabled"))
     )
     if enforce_entitlements:
         entitlement = await resolve_organization_llm_entitlement(
@@ -359,14 +371,7 @@ async def orchestrate_assistant_reply(
                 error_code=_map_entitlement_block_to_error_code(entitlement.block_reason),
                 error_message=entitlement.message,
             )
-        is_prod_env = (getattr(settings, "environment", "") or "").strip().lower() == "production"
         if provider is not None:
-            if is_prod_env:
-                return OrchestrationResult(
-                    status=GenerationStatus.failed,
-                    error_code=OrchestratorErrorCode.PROVIDER_ENTITLEMENT_BLOCKED,
-                    error_message="Direct provider injection is not permitted in production.",
-                )
             injected_name = _resolve_provider_name(provider)
             if injected_name not in entitlement.permitted_providers:
                 return OrchestrationResult(
@@ -822,7 +827,16 @@ async def orchestrate_assistant_reply(
     # PHASE 6: LLM Provider Invocation (OUTSIDE Database Transaction)
     # -------------------------------------------------------------------------
 
-    active_provider = provider or resolved_entitled_provider or get_llm_provider()
+    # In production, dispatch ONLY the provider resolved from organization entitlements;
+    # never fall back to global get_llm_provider() or arbitrary injected instances.
+    if is_prod_env:
+        if resolved_entitled_provider is None:
+            raise LLMConfigurationError(
+                "No authorized organization provider resolved for production dispatch."
+            )
+        active_provider = resolved_entitled_provider
+    else:
+        active_provider = provider or resolved_entitled_provider or get_llm_provider()
     resolved_provider_name = _resolve_provider_name(active_provider)
     llm_response: LLMResponse | None = None
     provider_error: Exception | None = None
