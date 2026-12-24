@@ -361,13 +361,13 @@ async def orchestrate_assistant_reply(
             )
         is_prod_env = (getattr(settings, "environment", "") or "").strip().lower() == "production"
         if provider is not None:
-            injected_name = _resolve_provider_name(provider)
-            if is_prod_env and injected_name == "mock":
+            if is_prod_env:
                 return OrchestrationResult(
                     status=GenerationStatus.failed,
                     error_code=OrchestratorErrorCode.PROVIDER_ENTITLEMENT_BLOCKED,
-                    error_message="Mock LLM provider is not permitted in production.",
+                    error_message="Direct provider injection is not permitted in production.",
                 )
+            injected_name = _resolve_provider_name(provider)
             if injected_name not in entitlement.permitted_providers:
                 return OrchestrationResult(
                     status=GenerationStatus.failed,

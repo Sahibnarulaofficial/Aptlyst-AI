@@ -129,9 +129,16 @@ async def test_production_with_global_mock_resolves_paid_byok_provider(monkeypat
 
 @pytest.mark.asyncio
 async def test_production_with_global_mock_resolves_trial_groq(monkeypatch) -> None:
+    """Proves production + global mock resolves Groq for an entitled trial org.
+
+    Uses a deliberately invalid global model name and asserts:
+    - resolve_provider_for_entitlement is called with the trial entitlement.
+    - The selected provider is GroqProvider with the authorized Groq model.
+    - Global mock/BYOK resolvers are never invoked.
+    """
     monkeypatch.setattr(settings, "environment", "production")
     monkeypatch.setattr(settings, "llm_provider", "mock")
-    monkeypatch.setattr(settings, "llm_model", "nonexistent-trial-model")
+    monkeypatch.setattr(settings, "llm_model", "nonexistent-global-mock-model")
     org_id, conv_id, chatbot, visitor_msg, bp = _make_ctx()
     ent = OrganizationEntitlement(
         mode=InferenceEntitlementMode.TRIAL_GROQ,
@@ -139,7 +146,9 @@ async def test_production_with_global_mock_resolves_trial_groq(monkeypatch) -> N
         permitted_providers=frozenset({"groq"}),
         is_trial=True,
     )
-    mock_trial = AsyncMock()
+    resolved_groq = GroqProvider(api_key="gsk-test-prod", model_name="openai/gpt-oss-120b")
+    mock_byok = AsyncMock()
+    mock_global = AsyncMock()
     with (
         patch(
             "app.services.llm.orchestrator.resolve_organization_llm_entitlement",
@@ -147,24 +156,33 @@ async def test_production_with_global_mock_resolves_trial_groq(monkeypatch) -> N
         ),
         patch(
             "app.services.llm.orchestrator.resolve_provider_for_entitlement",
-            return_value=GroqProvider(api_key="gsk-test-prod", model_name="openai/gpt-oss-120b"),
+            return_value=resolved_groq,
         ) as mock_resolve_ent,
         patch(
             "app.services.llm.orchestrator.resolve_authorized_llm_provider",
-            new=mock_trial,
+            new=mock_byok,
+        ),
+        patch(
+            "app.services.llm.orchestrator.get_llm_provider",
+            new=mock_global,
         ),
     ):
-        with pytest.raises(AttributeError, match="add"):
-            await orchestrate_assistant_reply(
-                _FakeDb([None, bp, None]),  # type: ignore[arg-type]
-                chatbot=chatbot,  # type: ignore[arg-type]
-                conversation_id=conv_id,
-                visitor_message=visitor_msg,  # type: ignore[arg-type]
-                expected_tenant_org_id=org_id,
-            )
+        # Verify clean pre-dispatch rejection when context exceeds max_input_tokens
+        # so no database write is needed while proving provider selection ran cleanly.
+        visitor_msg.content = "x" * 100_000
+        res = await orchestrate_assistant_reply(
+            _FakeDb([None, bp]),  # type: ignore[arg-type]
+            chatbot=chatbot,  # type: ignore[arg-type]
+            conversation_id=conv_id,
+            visitor_message=visitor_msg,  # type: ignore[arg-type]
+            expected_tenant_org_id=org_id,
+        )
 
-    mock_resolve_ent.assert_called_once()
-    mock_trial.assert_not_called()
+    mock_resolve_ent.assert_called_once_with(ent, byok_provider_factory=None)
+    mock_byok.assert_not_called()
+    mock_global.assert_not_called()
+    assert res.status == GenerationStatus.failed
+    assert res.error_code == OrchestratorErrorCode.CONTEXT_BUDGET_EXCEEDED
 
 
 @pytest.mark.asyncio
@@ -193,7 +211,42 @@ async def test_production_blocks_injected_mock_provider(monkeypatch) -> None:
 
     assert res.status == GenerationStatus.failed
     assert res.error_code == OrchestratorErrorCode.PROVIDER_ENTITLEMENT_BLOCKED
-    assert "Mock LLM provider is not permitted in production" in (res.error_message or "")
+    assert "Direct provider injection is not permitted in production" in (res.error_message or "")
+
+
+@pytest.mark.asyncio
+async def test_production_blocks_injected_provider_even_with_permitted_name(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "environment", "production")
+    monkeypatch.setattr(settings, "llm_provider", "mock")
+    org_id, conv_id, chatbot, visitor_msg, bp = _make_ctx()
+    ent = OrganizationEntitlement(
+        mode=InferenceEntitlementMode.PAID_BYOK,
+        organization_id=org_id,
+        permitted_providers=SUPPORTED_BYOK_PROVIDERS,
+        is_paid=True,
+        byok_config=BYOKProviderConfig(
+            provider_name="claude",
+            model_name="claude-sonnet-4",
+            has_valid_key=True,
+        ),
+    )
+    with patch(
+        "app.services.llm.orchestrator.resolve_organization_llm_entitlement",
+        new=AsyncMock(return_value=ent),
+    ):
+        res = await orchestrate_assistant_reply(
+            _FakeDb([None, bp]),  # type: ignore[arg-type]
+            chatbot=chatbot,  # type: ignore[arg-type]
+            conversation_id=conv_id,
+            visitor_message=visitor_msg,  # type: ignore[arg-type]
+            provider=AnthropicProvider(api_key="sk-ant-injected-bypass", model_name="claude-sonnet-4"),
+            expected_tenant_org_id=org_id,
+            byok_config=ent.byok_config,
+        )
+
+    assert res.status == GenerationStatus.failed
+    assert res.error_code == OrchestratorErrorCode.PROVIDER_ENTITLEMENT_BLOCKED
+    assert "Direct provider injection is not permitted in production" in (res.error_message or "")
 
 
 @pytest.mark.asyncio
