@@ -678,7 +678,7 @@ jobs:
 
           tests, skipped, failures, errors = assert_junit_zero_skips(
               "test-results-models.xml",
-              expected_exact_tests=1624,
+              expected_exact_tests=1628,
               max_age_seconds=1800,
               require_testcase_elements=True,
           )
