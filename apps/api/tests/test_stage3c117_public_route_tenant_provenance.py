@@ -1,4 +1,4 @@
-"""Public-route tenant provenance regression tests (Stages 3C.1.1.7 & 3C.1.1.8).
+"""Public-route tenant provenance regression tests (Stages 3C.1.1.7, 3C.1.1.8 & 3C.1.1.9).
 
 Proves create_visitor_message derives expected_tenant_org_id strictly from the
 persisted Chatbot record loaded by bot_id, and never from client-supplied data.
@@ -8,17 +8,27 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from typing import Any
 import uuid
 from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException, Response
 import pytest
+from sqlalchemy import and_, or_, select
+from sqlalchemy.sql import operators
+from sqlalchemy.sql.elements import (
+    BinaryExpression,
+    BindParameter,
+    BooleanClauseList,
+    ColumnClause,
+    UnaryExpression,
+)
 
 from app.api.public_chatbots import create_visitor_message
 from app.auth.visitor_session import VisitorSession
 from app.config import settings
-from app.models.chatbot import ChatbotStatus
-from app.models.conversation import ConversationStatus
+from app.models.chatbot import Chatbot, ChatbotStatus
+from app.models.conversation import Conversation, ConversationStatus
 from app.schemas.conversation import GenerationStatus, VisitorMessageCreate
 from app.services.llm.orchestrator import OrchestratorErrorCode
 
@@ -217,7 +227,166 @@ async def test_public_route_mismatched_conversation_never_invokes_orchestrator(
 
 
 # =============================================================================
-# Stage 3C.1.1.8 — Statement-Aware Negative Cases (A–D)
+# Stage 3C.1.1.9 — SQLAlchemy AST Predicate Semantics Helpers
+# =============================================================================
+
+
+def _get_single_table_name(stmt) -> str:
+    """Return the queried table name from a single-table SELECT statement."""
+    froms = stmt.get_final_froms()
+    if len(froms) != 1 or not hasattr(froms[0], "name"):
+        raise AssertionError(f"Expected single-table SELECT, got froms={froms!r}")
+    return str(froms[0].name)
+
+
+def _extract_column_ref(expr) -> tuple[str, str] | None:
+    """Return (table_name, column_name) if expr is a SQLAlchemy column element."""
+    if isinstance(expr, ColumnClause) and getattr(expr, "table", None) is not None:
+        return (str(expr.table.name), str(expr.name))
+    return None
+
+
+def _extract_bound_value(expr) -> tuple[bool, Any]:
+    """Return (True, value) if expr is a BindParameter literal value."""
+    if isinstance(expr, BindParameter):
+        return (True, expr.value)
+    return (False, None)
+
+
+def _eval_sql_expr(expr, row_table: str, row: Any) -> bool:
+    """Recursively evaluate a SQLAlchemy Boolean expression tree against an in-memory row."""
+    if isinstance(expr, BooleanClauseList):
+        if expr.operator is operators.and_:
+            return all(_eval_sql_expr(clause, row_table, row) for clause in expr.clauses)
+        if expr.operator is operators.or_:
+            return any(_eval_sql_expr(clause, row_table, row) for clause in expr.clauses)
+        raise AssertionError(f"Unsupported BooleanClauseList operator: {expr.operator!r}")
+
+    if isinstance(expr, UnaryExpression):
+        if expr.operator in (operators.inv, operators.not_):
+            return not _eval_sql_expr(expr.element, row_table, row)
+        raise AssertionError(f"Unsupported UnaryExpression operator: {expr.operator!r}")
+
+    if isinstance(expr, BinaryExpression):
+        if expr.operator is operators.and_:
+            return _eval_sql_expr(expr.left, row_table, row) and _eval_sql_expr(
+                expr.right, row_table, row
+            )
+        if expr.operator is operators.or_:
+            return _eval_sql_expr(expr.left, row_table, row) or _eval_sql_expr(
+                expr.right, row_table, row
+            )
+
+        left_col = _extract_column_ref(expr.left)
+        right_col = _extract_column_ref(expr.right)
+        left_is_val, left_val = _extract_bound_value(expr.left)
+        right_is_val, right_val = _extract_bound_value(expr.right)
+
+        if left_col is not None and right_is_val:
+            col_table, col_name = left_col
+            expected_val = right_val
+        elif right_col is not None and left_is_val:
+            col_table, col_name = right_col
+            expected_val = left_val
+        else:
+            raise AssertionError(f"Unsupported BinaryExpression operands: {expr!r}")
+
+        if col_table != row_table:
+            raise AssertionError(
+                f"Column table mismatch: expression references {col_table}.{col_name}, row is {row_table}"
+            )
+        actual_val = getattr(row, col_name)
+        if expr.operator is operators.eq:
+            return actual_val == expected_val
+        if expr.operator is operators.ne:
+            return actual_val != expected_val
+        raise AssertionError(f"Unsupported comparison operator: {expr.operator!r}")
+
+    raise AssertionError(f"Unsupported SQLAlchemy expression node: {type(expr).__name__} ({expr!r})")
+
+
+def _collect_and_conjuncts(expr) -> list[Any]:
+    """Flatten top-level AND nodes into a list of conjunct expressions.
+
+    OR nodes are NOT flattened so an OR predicate fails semantic AND verification.
+    """
+    if isinstance(expr, BooleanClauseList) and expr.operator is operators.and_:
+        result: list[Any] = []
+        for clause in expr.clauses:
+            result.extend(_collect_and_conjuncts(clause))
+        return result
+    if isinstance(expr, BinaryExpression) and expr.operator is operators.and_:
+        return _collect_and_conjuncts(expr.left) + _collect_and_conjuncts(expr.right)
+    return [expr]
+
+
+def _extract_equality_predicate(expr) -> tuple[str, str, Any] | None:
+    """If expr is `table.col == literal`, return (table, col, literal); otherwise None."""
+    if not isinstance(expr, BinaryExpression) or expr.operator is not operators.eq:
+        return None
+    left_col = _extract_column_ref(expr.left)
+    right_col = _extract_column_ref(expr.right)
+    left_is_val, left_val = _extract_bound_value(expr.left)
+    right_is_val, right_val = _extract_bound_value(expr.right)
+    if left_col is not None and right_is_val:
+        return (left_col[0], left_col[1], right_val)
+    if right_col is not None and left_is_val:
+        return (right_col[0], right_col[1], left_val)
+    return None
+
+
+def _assert_where_requires_and_equalities(
+    stmt,
+    *,
+    table_name: str,
+    required_equalities: dict[str, Any],
+) -> None:
+    """Assert SELECT statement queries `table_name` and AND-requires all `required_equalities`."""
+    actual_table = _get_single_table_name(stmt)
+    assert actual_table == table_name, f"Expected table {table_name!r}, got {actual_table!r}"
+
+    criteria = tuple(stmt._where_criteria)
+    assert criteria, f"Query on {table_name!r} has no WHERE criteria"
+
+    root = criteria[0] if len(criteria) == 1 else and_(*criteria)
+    conjuncts = _collect_and_conjuncts(root)
+
+    found_equalities: dict[tuple[str, str], list[Any]] = {}
+    for conjunct in conjuncts:
+        eq = _extract_equality_predicate(conjunct)
+        if eq is not None:
+            col_table, col_name, val = eq
+            found_equalities.setdefault((col_table, col_name), []).append(val)
+
+    for col_name, expected_val in required_equalities.items():
+        key = (table_name, col_name)
+        assert key in found_equalities, (
+            f"Query on {table_name!r} does not AND-require equality on {table_name}.{col_name}"
+        )
+        assert expected_val in found_equalities[key], (
+            f"Query on {table_name!r} checks {table_name}.{col_name} against "
+            f"{found_equalities[key]!r}, expected {expected_val!r}"
+        )
+
+
+def _execute_stmt_against_rows(stmt, table_name: str, rows: list[Any]):
+    """Evaluate stmt's actual SQLAlchemy WHERE expression tree against in-memory rows."""
+    actual_table = _get_single_table_name(stmt)
+    assert actual_table == table_name, f"Expected table {table_name!r}, got {actual_table!r}"
+
+    criteria = tuple(stmt._where_criteria)
+    root = and_(*criteria) if criteria else None
+    matched = [
+        row
+        for row in rows
+        if root is None or _eval_sql_expr(root, table_name, row)
+    ]
+    assert len(matched) <= 1, f"Expected scalar_one_or_none, got {len(matched)} rows"
+    return _ScalarResult(matched[0] if matched else None)
+
+
+# =============================================================================
+# Stage 3C.1.1.8 & 3C.1.1.9 — Semantic Negative Cases (A–D)
 # =============================================================================
 
 
@@ -297,7 +466,7 @@ async def test_public_route_ignores_spoofed_org_fields_in_request_body(monkeypat
 async def test_public_route_inactive_chatbot_query_predicate_blocks_orchestrator(
     monkeypatch,
 ) -> None:
-    """Test B: statement-aware check that inactive chatbot query filters on id AND status == active."""
+    """Test B: semantically verify chatbot query AND-requires id == bot_id AND status == active."""
     monkeypatch.setattr(settings, "environment", "production")
     bot_id = uuid.uuid4()
     conv_id = uuid.uuid4()
@@ -307,22 +476,21 @@ async def test_public_route_inactive_chatbot_query_predicate_blocks_orchestrator
         status=ChatbotStatus.inactive,
         instructions="Inactive bot.",
     )
-    seen_statements: list[str] = []
+    seen_tables: list[str] = []
 
-    class _StatementAwareBotDb:
+    class _AstEvaluatingBotDb:
         async def execute(self, stmt):
-            compiled = stmt.compile()
-            sql = str(compiled)
-            params = compiled.params
-            seen_statements.append(sql)
-            assert "FROM chatbots" in sql
-            assert "chatbots.id" in sql
-            assert "chatbots.status" in sql
-            assert bot_id in params.values()
-            assert ChatbotStatus.active in params.values()
-            if inactive_bot.status == ChatbotStatus.active:
-                return _ScalarResult(inactive_bot)
-            return _ScalarResult(None)
+            table = _get_single_table_name(stmt)
+            seen_tables.append(table)
+            _assert_where_requires_and_equalities(
+                stmt,
+                table_name="chatbots",
+                required_equalities={
+                    "id": bot_id,
+                    "status": ChatbotStatus.active,
+                },
+            )
+            return _execute_stmt_against_rows(stmt, "chatbots", [inactive_bot])
 
     session = VisitorSession(
         bot_id=bot_id,
@@ -343,12 +511,12 @@ async def test_public_route_inactive_chatbot_query_predicate_blocks_orchestrator
                 body=VisitorMessageCreate(content="Hello inactive bot"),
                 request=_make_request(),  # type: ignore[arg-type]
                 response=Response(),
-                db=_StatementAwareBotDb(),  # type: ignore[arg-type]
+                db=_AstEvaluatingBotDb(),  # type: ignore[arg-type]
                 session=session,
             )
 
     assert exc_info.value.status_code == 404
-    assert len(seen_statements) == 1
+    assert seen_tables == ["chatbots"]
     mock_orch.assert_not_called()
 
 
@@ -356,7 +524,7 @@ async def test_public_route_inactive_chatbot_query_predicate_blocks_orchestrator
 async def test_public_route_conversation_from_other_chatbot_query_predicate_blocks_orchestrator(
     monkeypatch,
 ) -> None:
-    """Test C: statement-aware check that conversation query filters on BOTH id AND chatbot_id."""
+    """Test C: semantically verify conversation query AND-requires id == conv_id AND chatbot_id == bot_id."""
     monkeypatch.setattr(settings, "environment", "production")
     requested_bot_id = uuid.uuid4()
     other_bot_id = uuid.uuid4()
@@ -373,26 +541,33 @@ async def test_public_route_conversation_from_other_chatbot_query_predicate_bloc
         chatbot_id=other_bot_id,
         status=ConversationStatus.active,
     )
-    checked_conv_query = False
+    seen_tables: list[str] = []
 
-    class _StatementAwareConvDb:
+    class _AstEvaluatingConvDb:
         async def execute(self, stmt):
-            nonlocal checked_conv_query
-            compiled = stmt.compile()
-            sql = str(compiled)
-            params = compiled.params
-            if "FROM chatbots" in sql:
-                return _ScalarResult(active_bot)
-            if "FROM conversations" in sql:
-                checked_conv_query = True
-                assert "conversations.id" in sql
-                assert "conversations.chatbot_id" in sql
-                assert conv_id in params.values()
-                assert requested_bot_id in params.values()
-                if other_bot_conv.chatbot_id == requested_bot_id:
-                    return _ScalarResult(other_bot_conv)
-                return _ScalarResult(None)
-            raise AssertionError(f"Unexpected SQL: {sql}")
+            table = _get_single_table_name(stmt)
+            seen_tables.append(table)
+            if table == "chatbots":
+                _assert_where_requires_and_equalities(
+                    stmt,
+                    table_name="chatbots",
+                    required_equalities={
+                        "id": requested_bot_id,
+                        "status": ChatbotStatus.active,
+                    },
+                )
+                return _execute_stmt_against_rows(stmt, "chatbots", [active_bot])
+            if table == "conversations":
+                _assert_where_requires_and_equalities(
+                    stmt,
+                    table_name="conversations",
+                    required_equalities={
+                        "id": conv_id,
+                        "chatbot_id": requested_bot_id,
+                    },
+                )
+                return _execute_stmt_against_rows(stmt, "conversations", [other_bot_conv])
+            raise AssertionError(f"Unexpected table query: {table}")
 
     session = VisitorSession(
         bot_id=requested_bot_id,
@@ -413,12 +588,12 @@ async def test_public_route_conversation_from_other_chatbot_query_predicate_bloc
                 body=VisitorMessageCreate(content="Cross-bot conv attempt"),
                 request=_make_request(),  # type: ignore[arg-type]
                 response=Response(),
-                db=_StatementAwareConvDb(),  # type: ignore[arg-type]
+                db=_AstEvaluatingConvDb(),  # type: ignore[arg-type]
                 session=session,
             )
 
     assert exc_info.value.status_code == 404
-    assert checked_conv_query is True
+    assert seen_tables == ["chatbots", "conversations"]
     mock_orch.assert_not_called()
 
 
@@ -469,3 +644,131 @@ async def test_public_route_null_persisted_org_id_rejected_by_production_orchest
     assert resp.generation_status == GenerationStatus.failed
     assert resp.assistant_reply is None
     mock_cred.assert_not_called()
+
+
+# =============================================================================
+# Stage 3C.1.1.9 — Mutation-Sensitivity Checks for Predicate Assertions
+# =============================================================================
+
+
+def test_chatbot_predicate_assertion_detects_mutations() -> None:
+    """Prove missing predicate, OR semantics, wrong status, or inverted op all fail."""
+    bot_id = uuid.uuid4()
+    inactive_bot = SimpleNamespace(
+        id=bot_id,
+        organization_id=uuid.uuid4(),
+        status=ChatbotStatus.inactive,
+    )
+    active_bot = SimpleNamespace(
+        id=bot_id,
+        organization_id=uuid.uuid4(),
+        status=ChatbotStatus.active,
+    )
+
+    valid_stmt = select(Chatbot).where(
+        Chatbot.id == bot_id,
+        Chatbot.status == ChatbotStatus.active,
+    )
+    _assert_where_requires_and_equalities(
+        valid_stmt,
+        table_name="chatbots",
+        required_equalities={"id": bot_id, "status": ChatbotStatus.active},
+    )
+    assert _execute_stmt_against_rows(valid_stmt, "chatbots", [inactive_bot]).scalar_one_or_none() is None
+    assert _execute_stmt_against_rows(valid_stmt, "chatbots", [active_bot]).scalar_one_or_none() is active_bot
+
+    mutations = [
+        ("missing_status", select(Chatbot).where(Chatbot.id == bot_id)),
+        ("missing_id", select(Chatbot).where(Chatbot.status == ChatbotStatus.active)),
+        ("or_semantics", select(Chatbot).where(or_(Chatbot.id == bot_id, Chatbot.status == ChatbotStatus.active))),
+        ("wrong_status", select(Chatbot).where(Chatbot.id == bot_id, Chatbot.status == ChatbotStatus.inactive)),
+        ("inverted_status", select(Chatbot).where(Chatbot.id == bot_id, Chatbot.status != ChatbotStatus.active)),
+    ]
+    other_active_bot = SimpleNamespace(
+        id=uuid.uuid4(),
+        organization_id=uuid.uuid4(),
+        status=ChatbotStatus.active,
+    )
+    for name, mutated_stmt in mutations:
+        with pytest.raises(AssertionError, match=r".+"):
+            _assert_where_requires_and_equalities(
+                mutated_stmt,
+                table_name="chatbots",
+                required_equalities={"id": bot_id, "status": ChatbotStatus.active},
+            )
+        if name == "missing_id":
+            assert _execute_stmt_against_rows(
+                mutated_stmt, "chatbots", [other_active_bot]
+            ).scalar_one_or_none() is other_active_bot
+        else:
+            assert _execute_stmt_against_rows(
+                mutated_stmt, "chatbots", [inactive_bot]
+            ).scalar_one_or_none() is inactive_bot, f"Mutation {name!r} unexpectedly excluded inactive_bot"
+
+
+def test_conversation_predicate_assertion_detects_mutations() -> None:
+    """Prove missing predicate, OR semantics, wrong chatbot_id, or inverted op all fail."""
+    requested_bot_id = uuid.uuid4()
+    other_bot_id = uuid.uuid4()
+    conv_id = uuid.uuid4()
+    other_bot_conv = SimpleNamespace(
+        id=conv_id,
+        organization_id=uuid.uuid4(),
+        chatbot_id=other_bot_id,
+        status=ConversationStatus.active,
+    )
+    matching_conv = SimpleNamespace(
+        id=conv_id,
+        organization_id=uuid.uuid4(),
+        chatbot_id=requested_bot_id,
+        status=ConversationStatus.active,
+    )
+
+    valid_stmt = select(Conversation).where(
+        Conversation.id == conv_id,
+        Conversation.chatbot_id == requested_bot_id,
+    )
+    _assert_where_requires_and_equalities(
+        valid_stmt,
+        table_name="conversations",
+        required_equalities={"id": conv_id, "chatbot_id": requested_bot_id},
+    )
+    assert _execute_stmt_against_rows(valid_stmt, "conversations", [other_bot_conv]).scalar_one_or_none() is None
+    assert _execute_stmt_against_rows(valid_stmt, "conversations", [matching_conv]).scalar_one_or_none() is matching_conv
+
+    mutations = [
+        ("missing_chatbot_id", select(Conversation).where(Conversation.id == conv_id)),
+        ("missing_id", select(Conversation).where(Conversation.chatbot_id == requested_bot_id)),
+        (
+            "or_semantics",
+            select(Conversation).where(
+                or_(Conversation.id == conv_id, Conversation.chatbot_id == requested_bot_id)
+            ),
+        ),
+        (
+            "wrong_chatbot_id",
+            select(Conversation).where(
+                Conversation.id == conv_id,
+                Conversation.chatbot_id == other_bot_id,
+            ),
+        ),
+        (
+            "inverted_chatbot_id",
+            select(Conversation).where(
+                Conversation.id == conv_id,
+                Conversation.chatbot_id != requested_bot_id,
+            ),
+        ),
+    ]
+    for name, mutated_stmt in mutations:
+        with pytest.raises(AssertionError, match=r".+"):
+            _assert_where_requires_and_equalities(
+                mutated_stmt,
+                table_name="conversations",
+                required_equalities={"id": conv_id, "chatbot_id": requested_bot_id},
+            )
+        if name != "missing_id":
+            assert _execute_stmt_against_rows(
+                mutated_stmt, "conversations", [other_bot_conv]
+            ).scalar_one_or_none() is other_bot_conv, f"Mutation {name!r} unexpectedly excluded other_bot_conv"
+
