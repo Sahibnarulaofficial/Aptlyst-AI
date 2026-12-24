@@ -38,7 +38,7 @@ class _CountingFakeDb:
         return _ScalarResult(self._responses.pop(0))
 
 
-def _make_ctx(bot_org_id=_SENTINEL if False else None, *, use_default: bool = True):
+def _make_ctx(bot_org_id=None, *, use_default: bool = True):
     org_id = uuid.uuid4()
     conv_id = uuid.uuid4()
     chatbot = SimpleNamespace(
