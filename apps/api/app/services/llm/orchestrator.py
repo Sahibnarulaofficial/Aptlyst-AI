@@ -359,8 +359,15 @@ async def orchestrate_assistant_reply(
                 error_code=_map_entitlement_block_to_error_code(entitlement.block_reason),
                 error_message=entitlement.message,
             )
+        is_prod_env = (getattr(settings, "environment", "") or "").strip().lower() == "production"
         if provider is not None:
             injected_name = _resolve_provider_name(provider)
+            if is_prod_env and injected_name == "mock":
+                return OrchestrationResult(
+                    status=GenerationStatus.failed,
+                    error_code=OrchestratorErrorCode.PROVIDER_ENTITLEMENT_BLOCKED,
+                    error_message="Mock LLM provider is not permitted in production.",
+                )
             if injected_name not in entitlement.permitted_providers:
                 return OrchestrationResult(
                     status=GenerationStatus.failed,
@@ -370,7 +377,7 @@ async def orchestrate_assistant_reply(
                         f"mode '{entitlement.mode.value}'."
                     ),
                 )
-        elif settings.llm_provider.strip().lower() != "mock":
+        elif is_prod_env or settings.llm_provider.strip().lower() != "mock":
             try:
                 if (
                     entitlement.mode == InferenceEntitlementMode.PAID_BYOK
