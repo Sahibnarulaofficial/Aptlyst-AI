@@ -315,6 +315,27 @@ async def orchestrate_assistant_reply(
             error_message="Direct provider injection is not permitted in production.",
         )
 
+    if is_prod_env:
+        bot_org_id = getattr(chatbot, "organization_id", None) if chatbot is not None else None
+        if not isinstance(bot_org_id, uuid.UUID):
+            return OrchestrationResult(
+                status=GenerationStatus.failed,
+                error_code=OrchestratorErrorCode.PROVIDER_ENTITLEMENT_BLOCKED,
+                error_message="Persisted chatbot organization context is missing or invalid.",
+            )
+        if not isinstance(expected_tenant_org_id, uuid.UUID):
+            return OrchestrationResult(
+                status=GenerationStatus.failed,
+                error_code=OrchestratorErrorCode.PROVIDER_ENTITLEMENT_BLOCKED,
+                error_message="Trusted tenant organization context is required in production.",
+            )
+        if expected_tenant_org_id != bot_org_id:
+            return OrchestrationResult(
+                status=GenerationStatus.failed,
+                error_code=OrchestratorErrorCode.PROVIDER_ENTITLEMENT_BLOCKED,
+                error_message="Tenant organization context does not match persisted chatbot ownership.",
+            )
+
     # 2. Provider Disabled Safeguard
     if settings.llm_provider.strip().lower() == "disabled":
         return OrchestrationResult(

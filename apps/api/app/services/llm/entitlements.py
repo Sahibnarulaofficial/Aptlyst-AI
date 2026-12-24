@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings, validate_deployment_environment
 from app.models.billing import OrganizationBillingPeriod
 from app.models.subscription import Subscription, SubscriptionStatus
+from app.services.billing.pricing import GROQ_GPT_OSS_120B_PRICING
 from app.services.llm.base import BaseLLMProvider, LLMConfigurationError
 from app.services.llm.groq import GroqProvider
 
@@ -30,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 TRIAL_ALLOWED_PROVIDERS: frozenset[str] = frozenset({"groq"})
 SUPPORTED_BYOK_PROVIDERS: frozenset[str] = frozenset({"openai", "gemini", "claude"})
+AUTHORITATIVE_TRIAL_GROQ_MODEL: str = GROQ_GPT_OSS_120B_PRICING.model_name
 
 
 class InferenceEntitlementMode(str, enum.Enum):
@@ -418,9 +420,14 @@ def resolve_provider_for_entitlement(
             raise LLMConfigurationError(
                 "Groq API key is not configured for trial inference."
             )
+        trial_model = (AUTHORITATIVE_TRIAL_GROQ_MODEL or "").strip()
+        if not trial_model:
+            raise LLMConfigurationError(
+                "Authoritative trial Groq model is not configured."
+            )
         return GroqProvider(
             api_key=api_key,
-            model_name=settings.llm_model,
+            model_name=trial_model,
         )
 
     if entitlement.mode == InferenceEntitlementMode.PAID_BYOK:
