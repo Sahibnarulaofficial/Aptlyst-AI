@@ -283,30 +283,8 @@ async def orchestrate_assistant_reply(
     correlation_key = f"reply:{visitor_message.id}"
 
     # -------------------------------------------------------------------------
-    # PHASE 1: Idempotency & Task Acquisition (Transaction 1)
+    # PHASE 0: Unconditional Production Boundary (runs BEFORE any DB lookup or replay)
     # -------------------------------------------------------------------------
-
-    # 1. Preliminary Check: Has this visitor message already been answered?
-    stmt_existing_reply = select(Message).where(
-        Message.conversation_id == conversation_id,
-        Message.client_message_id == correlation_key,
-    )
-    existing_reply = (await db.execute(stmt_existing_reply)).scalar_one_or_none()
-    if existing_reply is not None:
-        # Load task if available
-        stmt_task = select(GenerationTask).where(
-            GenerationTask.visitor_message_id == visitor_message.id
-        )
-        task = (await db.execute(stmt_task)).scalar_one_or_none()
-        return OrchestrationResult(
-            status=GenerationStatus.completed,
-            reply_message=existing_reply,
-            task=task,
-            is_idempotent_replay=True,
-        )
-
-    # 1b. Unconditional Production Boundary: never allow direct provider injection in production,
-    # regardless of global settings.llm_provider (mock/disabled/groq) or optional entitlement args.
     is_prod_env = (getattr(settings, "environment", "") or "").strip().lower() == "production"
     if is_prod_env and provider is not None:
         return OrchestrationResult(
@@ -335,6 +313,29 @@ async def orchestrate_assistant_reply(
                 error_code=OrchestratorErrorCode.PROVIDER_ENTITLEMENT_BLOCKED,
                 error_message="Tenant organization context does not match persisted chatbot ownership.",
             )
+
+    # -------------------------------------------------------------------------
+    # PHASE 1: Idempotency & Task Acquisition (Transaction 1)
+    # -------------------------------------------------------------------------
+
+    # 1. Preliminary Check: Has this visitor message already been answered?
+    stmt_existing_reply = select(Message).where(
+        Message.conversation_id == conversation_id,
+        Message.client_message_id == correlation_key,
+    )
+    existing_reply = (await db.execute(stmt_existing_reply)).scalar_one_or_none()
+    if existing_reply is not None:
+        # Load task if available
+        stmt_task = select(GenerationTask).where(
+            GenerationTask.visitor_message_id == visitor_message.id
+        )
+        task = (await db.execute(stmt_task)).scalar_one_or_none()
+        return OrchestrationResult(
+            status=GenerationStatus.completed,
+            reply_message=existing_reply,
+            task=task,
+            is_idempotent_replay=True,
+        )
 
     # 2. Provider Disabled Safeguard
     if settings.llm_provider.strip().lower() == "disabled":
