@@ -665,6 +665,7 @@ jobs:
             tests/test_stage3c11_public_chat_runtime_integration.py \
             tests/test_stage3c111_byok_pricing_integrity.py \
             tests/test_stage3c112_production_provider_isolation.py \
+            tests/test_stage3c115_trial_model_and_tenant_context.py \
             --junitxml=test-results-models.xml
 
       - name: Enforce zero skipped tests in focused regression JUnit report
@@ -675,7 +676,7 @@ jobs:
 
           tests, skipped, failures, errors = assert_junit_zero_skips(
               "test-results-models.xml",
-              expected_exact_tests=1606,
+              expected_exact_tests=1613,
               max_age_seconds=1800,
               require_testcase_elements=True,
           )
