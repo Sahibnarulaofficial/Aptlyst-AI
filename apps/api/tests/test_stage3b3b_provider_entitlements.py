@@ -446,12 +446,22 @@ async def test_paid_byok_provider_failure_never_falls_back_to_groq() -> None:
         orch_settings.environment = "test"
         orch_settings.billing_grace_period_days = 7
 
+        from app.services.billing.pricing import ModelPricing
+
+        test_openai_pricing = ModelPricing(
+            model_name="gpt-4o-mini",
+            pricing_version="test-openai-byok-v1",
+            input_rate_micros_per_million=150_000,
+            output_rate_micros_per_million=600_000,
+            max_input_tokens=16_000,
+            max_output_tokens=2_000,
+        )
         res = await orchestrate_assistant_reply(
             db,
             chatbot=bot,
             conversation_id=conv.id,
             visitor_message=msg,
-            pricing=MOCK_GPT_4O_MINI_PRICING,
+            pricing=test_openai_pricing,
             byok_config=BYOKProviderConfig(provider_name="openai", model_name="gpt-4o-mini", has_valid_key=True),
             byok_provider_factory=lambda _cfg: FailingOpenAI(),
             now=now,
