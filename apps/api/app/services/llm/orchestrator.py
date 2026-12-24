@@ -312,55 +312,7 @@ async def orchestrate_assistant_reply(
             reply_message=None,
         )
 
-    # 3. Resolve Pricing Configuration
-    resolved_pricing: ModelPricing
-    if pricing is not None:
-        resolved_pricing = pricing
-    else:
-        try:
-            pricing_version = (
-                GROQ_PRICING_VERSION
-                if settings.llm_provider.strip().lower() == "groq"
-                else DEV_MOCK_PRICING_VERSION
-            )
-            resolved_pricing = get_model_pricing(settings.llm_model, pricing_version)
-        except Exception as exc:
-            logger.error(
-                "Pricing configuration not found for model '%s': %s. "
-                "Register a ModelPricing entry in pricing.py.",
-                settings.llm_model,
-                exc,
-            )
-            return OrchestrationResult(
-                status=GenerationStatus.failed,
-                error_code=OrchestratorErrorCode.PRE_DISPATCH_FAILURE,
-                error_message=(
-                    f"Model pricing not configured for '{settings.llm_model}'. "
-                    "Contact support if this error persists."
-                ),
-            )
-
-    # 3.5. Pre-Reservation Input Budget Check (never silently truncate current visitor message)
-    if isinstance(visitor_message.content, str):
-        sys_instructions = chatbot.instructions if isinstance(chatbot.instructions, str) else None
-        try:
-            validate_minimum_input_budget(
-                system_prompt=sys_instructions,
-                current_message_content=visitor_message.content,
-                max_input_tokens=resolved_pricing.max_input_tokens,
-                safety_margin_tokens=PROVIDER_OVERHEAD_SAFETY_MARGIN_TOKENS,
-            )
-        except ContextBudgetExceededError:
-            logger.warning(
-                "Visitor message rejected pre-dispatch: exceeds safe input context budget"
-            )
-            return OrchestrationResult(
-                status=GenerationStatus.failed,
-                error_code=OrchestratorErrorCode.CONTEXT_BUDGET_EXCEEDED,
-                error_message="Request exceeds the supported context size.",
-            )
-
-    # 4. Resolve Active Billing Period for Tenant
+    # 3. Resolve Active Billing Period for Tenant
     stmt_bp = select(OrganizationBillingPeriod).where(
         OrganizationBillingPeriod.organization_id == chatbot.organization_id,
         OrganizationBillingPeriod.is_active == True,
@@ -374,8 +326,9 @@ async def orchestrate_assistant_reply(
             error_message="No active billing period found for organization",
         )
 
-    # 4b. Organization-Scoped Provider Entitlement Gate (never trust global singleton)
+    # 3b. Organization-Scoped Provider Entitlement Gate (resolved BEFORE pricing!)
     resolved_entitled_provider: BaseLLMProvider | None = None
+    entitlement: OrganizationEntitlement | None = None
     explicit_entitlement_check = any(
         x is not None
         for x in (
@@ -444,6 +397,103 @@ async def orchestrate_assistant_reply(
                     error_code=err_code,
                     error_message=str(cfg_exc),
                 )
+
+    # 4. Derive authoritative provider & model identity, then resolve matching pricing
+    if resolved_entitled_provider is not None:
+        effective_provider_name = _resolve_provider_name(resolved_entitled_provider)
+        effective_model_name = (
+            getattr(resolved_entitled_provider, "model_name", None)
+            or (entitlement.byok_config.model_name if entitlement and entitlement.byok_config else settings.llm_model)
+        )
+    elif provider is not None:
+        effective_provider_name = _resolve_provider_name(provider)
+        effective_model_name = getattr(provider, "model_name", None) or settings.llm_model
+    elif entitlement is not None and entitlement.mode == InferenceEntitlementMode.PAID_BYOK and entitlement.byok_config is not None:
+        effective_provider_name = entitlement.byok_config.provider_name.strip().lower()
+        effective_model_name = entitlement.byok_config.model_name.strip()
+    else:
+        effective_provider_name = settings.llm_provider.strip().lower()
+        effective_model_name = settings.llm_model
+
+    is_paid_byok_mode = (
+        entitlement is not None and entitlement.mode == InferenceEntitlementMode.PAID_BYOK
+    )
+
+    resolved_pricing: ModelPricing
+    if pricing is not None:
+        if is_paid_byok_mode:
+            if pricing.is_mock or pricing.pricing_version == GROQ_PRICING_VERSION:
+                return OrchestrationResult(
+                    status=GenerationStatus.failed,
+                    error_code=OrchestratorErrorCode.PRE_DISPATCH_FAILURE,
+                    error_message=(
+                        f"Pricing version '{pricing.pricing_version}' is not valid for paid BYOK "
+                        f"provider '{effective_provider_name}'."
+                    ),
+                )
+            if effective_model_name and pricing.model_name != effective_model_name:
+                return OrchestrationResult(
+                    status=GenerationStatus.failed,
+                    error_code=OrchestratorErrorCode.PRE_DISPATCH_FAILURE,
+                    error_message=(
+                        f"Pricing model '{pricing.model_name}' does not match authorized model "
+                        f"'{effective_model_name}'."
+                    ),
+                )
+        resolved_pricing = pricing
+    else:
+        if is_paid_byok_mode:
+            return OrchestrationResult(
+                status=GenerationStatus.failed,
+                error_code=OrchestratorErrorCode.PRE_DISPATCH_FAILURE,
+                error_message=(
+                    f"Model pricing not configured for BYOK provider '{effective_provider_name}' "
+                    f"and model '{effective_model_name}'."
+                ),
+            )
+        try:
+            pricing_version = (
+                GROQ_PRICING_VERSION
+                if effective_provider_name == "groq"
+                else DEV_MOCK_PRICING_VERSION
+            )
+            resolved_pricing = get_model_pricing(effective_model_name, pricing_version)
+        except Exception as exc:
+            logger.error(
+                "Pricing configuration not found for provider '%s', model '%s': %s. "
+                "Register a ModelPricing entry in pricing.py.",
+                effective_provider_name,
+                effective_model_name,
+                exc,
+            )
+            return OrchestrationResult(
+                status=GenerationStatus.failed,
+                error_code=OrchestratorErrorCode.PRE_DISPATCH_FAILURE,
+                error_message=(
+                    f"Model pricing not configured for '{effective_model_name}'. "
+                    "Contact support if this error persists."
+                ),
+            )
+
+    # 4.5. Pre-Reservation Input Budget Check (never silently truncate current visitor message)
+    if isinstance(visitor_message.content, str):
+        sys_instructions = chatbot.instructions if isinstance(chatbot.instructions, str) else None
+        try:
+            validate_minimum_input_budget(
+                system_prompt=sys_instructions,
+                current_message_content=visitor_message.content,
+                max_input_tokens=resolved_pricing.max_input_tokens,
+                safety_margin_tokens=PROVIDER_OVERHEAD_SAFETY_MARGIN_TOKENS,
+            )
+        except ContextBudgetExceededError:
+            logger.warning(
+                "Visitor message rejected pre-dispatch: exceeds safe input context budget"
+            )
+            return OrchestrationResult(
+                status=GenerationStatus.failed,
+                error_code=OrchestratorErrorCode.CONTEXT_BUDGET_EXCEEDED,
+                error_message="Request exceeds the supported context size.",
+            )
 
     # 5. Acquire or Create GenerationTask with Lease Fencing
     worker_lease_token = uuid.uuid4()

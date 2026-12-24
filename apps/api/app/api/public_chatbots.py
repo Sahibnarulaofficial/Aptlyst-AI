@@ -134,7 +134,8 @@ async def _execute_orchestrated_generation(
             generation_error=None,
         )
 
-    is_live_mode = settings.llm_provider.strip().lower() not in ("mock", "disabled")
+    is_prod_env = (getattr(settings, "environment", "") or "").strip().lower() == "production"
+    is_live_mode = is_prod_env or settings.llm_provider.strip().lower() not in ("mock", "disabled")
     try:
         orch_result = await orchestrate_assistant_reply(
             db=db,

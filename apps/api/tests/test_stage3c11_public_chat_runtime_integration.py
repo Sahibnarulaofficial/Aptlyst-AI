@@ -156,18 +156,18 @@ async def test_orchestrator_uses_async_provider_factory_for_paid_byok(
             new=mock_resolver,
         ),
     ):
-        # Stop right after Phase 4b by returning None for GenerationTask and triggering clean AttributeError/stop
         db = _FakeDb([None, bp, None])
-        with pytest.raises(Exception):
-            await orchestrate_assistant_reply(
-                db,  # type: ignore[arg-type]
-                chatbot=chatbot,  # type: ignore[arg-type]
-                conversation_id=conv_id,
-                visitor_message=visitor_msg,  # type: ignore[arg-type]
-                expected_tenant_org_id=org_id,
-                byok_config=ent.byok_config,
-            )
+        result = await orchestrate_assistant_reply(
+            db,  # type: ignore[arg-type]
+            chatbot=chatbot,  # type: ignore[arg-type]
+            conversation_id=conv_id,
+            visitor_message=visitor_msg,  # type: ignore[arg-type]
+            expected_tenant_org_id=org_id,
+            byok_config=ent.byok_config,
+        )
 
+    assert result.status == GenerationStatus.failed
+    assert result.error_code == OrchestratorErrorCode.PRE_DISPATCH_FAILURE
     mock_resolver.assert_awaited_once()
     assert mock_resolver.call_args.kwargs["expected_organization_id"] == org_id
     assert mock_resolver.call_args.kwargs["entitlement"] == ent
