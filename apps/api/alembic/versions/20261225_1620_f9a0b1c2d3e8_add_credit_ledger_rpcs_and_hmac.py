@@ -1093,7 +1093,7 @@ def upgrade() -> None:
                    AND status = 'closing'
                    AND reserved_credits = 0;
 
-                v_close_key := pg_catalog.left(p_idempotency_key || ':final_close', 128);
+                v_close_key := pg_catalog.left(p_idempotency_key || pg_catalog.chr(58) || 'final_close', 128);
                 v_fp := billing_ledger._sha256_hex(
                     'closed_on_final_settlement|'
                     || p_account.organization_id::text || '|'
