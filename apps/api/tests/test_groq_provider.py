@@ -757,45 +757,76 @@ async def test_orchestrator_missing_pricing_fails_closed() -> None:
     PRE_DISPATCH_FAILURE, NOT silently fall back to MOCK_GPT_4O_MINI_PRICING.
     """
     from unittest.mock import AsyncMock, MagicMock, patch
+    import uuid
 
     from app.services.billing.pricing import ModelPricingNotFoundError
+    from app.services.llm.entitlements import (
+        InferenceEntitlementMode,
+        OrganizationEntitlement,
+        TRIAL_ALLOWED_PROVIDERS,
+    )
     from app.services.llm.orchestrator import (
         OrchestratorErrorCode,
         orchestrate_assistant_reply,
     )
     from app.schemas.conversation import GenerationStatus
 
+    org_id = uuid.uuid4()
     mock_db = MagicMock()
     mock_db.execute = AsyncMock()
 
-    # Simulate: no existing reply
+    # Simulate: 1) no existing reply, 2) active OrganizationBillingPeriod
     reply_result = MagicMock()
     reply_result.scalar_one_or_none.return_value = None
-    mock_db.execute.return_value = reply_result
+    bp_result = MagicMock()
+    mock_bp = MagicMock()
+    mock_bp.organization_id = org_id
+    mock_bp.is_active = True
+    mock_bp.is_blocked = False
+    bp_result.scalar_one_or_none.return_value = mock_bp
+    mock_db.execute.side_effect = [reply_result, bp_result]
 
     mock_chatbot = MagicMock()
-    mock_chatbot.organization_id = "org-test"
+    mock_chatbot.organization_id = org_id
 
     mock_message = MagicMock()
-    mock_message.id = "msg-test"
+    mock_message.id = uuid.uuid4()
+
+    allowed_entitlement = OrganizationEntitlement(
+        mode=InferenceEntitlementMode.TRIAL_GROQ,
+        organization_id=org_id,
+        permitted_providers=TRIAL_ALLOWED_PROVIDERS,
+        is_trial=True,
+    )
+    mock_provider = MagicMock()
+    mock_provider.provider_name = "groq"
+    mock_provider.model_name = "unknown-model-xyz"
 
     with patch(
         "app.services.llm.orchestrator.settings"
     ) as mock_settings, patch(
+        "app.services.llm.orchestrator.resolve_organization_llm_entitlement",
+        new=AsyncMock(return_value=allowed_entitlement),
+    ), patch(
+        "app.services.llm.orchestrator.resolve_provider_for_entitlement",
+        return_value=mock_provider,
+    ), patch(
         "app.services.llm.orchestrator.get_model_pricing",
         side_effect=ModelPricingNotFoundError("not found"),
-    ):
+    ) as mock_get_pricing:
+        mock_settings.environment = "test"
         mock_settings.llm_provider = "groq"
         mock_settings.llm_model = "unknown-model-xyz"
 
         result = await orchestrate_assistant_reply(
             mock_db,
             chatbot=mock_chatbot,
-            conversation_id="conv-test",
+            conversation_id=uuid.uuid4(),
             visitor_message=mock_message,
             pricing=None,  # Force catalog lookup
         )
 
+    mock_get_pricing.assert_called_once()
     assert result.status == GenerationStatus.failed
     assert result.error_code == OrchestratorErrorCode.PRE_DISPATCH_FAILURE
     assert result.error_code != OrchestratorErrorCode.QUOTA_EXHAUSTED
@@ -1374,7 +1405,7 @@ async def test_orchestrator_caps_output_tokens_and_enforces_input_budget() -> No
 async def test_public_endpoint_oversized_multibyte_visitor_message_rejected_safely_preserving_persistence() -> None:
     """End-to-end: 2,000-char multi-byte visitor message + long instructions is saved intact,
     rejected pre-dispatch with safe visitor error, zero provider calls, zero attempts, zero reservations."""
-    from unittest.mock import patch
+    from unittest.mock import AsyncMock, patch
     from fastapi import Response
     from tests.test_public_chat_orchestration import (
         _create_test_environment,
@@ -1383,6 +1414,11 @@ async def test_public_endpoint_oversized_multibyte_visitor_message_rejected_safe
     from app.api.public_chatbots import create_visitor_message
     from app.models.billing import ReservationStatus
     from app.schemas.conversation import GenerationStatus, VisitorMessageCreate
+    from app.services.llm.entitlements import (
+        InferenceEntitlementMode,
+        OrganizationEntitlement,
+        TRIAL_ALLOWED_PROVIDERS,
+    )
 
     bot, conv, bp, db, v_session = _create_test_environment()
     bot.instructions = "s" * 5_000
@@ -1394,17 +1430,37 @@ async def test_public_endpoint_oversized_multibyte_visitor_message_rejected_safe
     provider_called = False
 
     class NeverCalledProvider:
+        provider_name = "groq"
+        model_name = "openai/gpt-oss-120b"
+
         async def generate_reply(self, *args, **kwargs):
             nonlocal provider_called
             provider_called = True
             raise AssertionError("Provider must not be called")
 
+    allowed_entitlement = OrganizationEntitlement(
+        mode=InferenceEntitlementMode.TRIAL_GROQ,
+        organization_id=bot.organization_id,
+        permitted_providers=TRIAL_ALLOWED_PROVIDERS,
+        is_trial=True,
+    )
+
     with patch("app.api.public_chatbots.settings") as pub_settings, \
          patch("app.services.llm.orchestrator.settings") as orch_settings, \
+         patch(
+             "app.services.llm.orchestrator.resolve_organization_llm_entitlement",
+             new=AsyncMock(return_value=allowed_entitlement),
+         ), \
+         patch(
+             "app.services.llm.orchestrator.resolve_provider_for_entitlement",
+             return_value=NeverCalledProvider(),
+         ), \
          patch("app.services.llm.orchestrator.get_llm_provider", return_value=NeverCalledProvider()):
+        pub_settings.environment = "test"
         pub_settings.llm_provider = "groq"
         pub_settings.rate_limit_message_create_per_visitor_minute = 100
         pub_settings.rate_limit_message_create_per_ip_minute = 100
+        orch_settings.environment = "test"
         orch_settings.llm_provider = "groq"
         orch_settings.llm_model = "openai/gpt-oss-120b"
         orch_settings.llm_max_context_messages = 10
