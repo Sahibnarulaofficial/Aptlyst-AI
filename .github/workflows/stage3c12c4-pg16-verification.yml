@@ -124,7 +124,10 @@ jobs:
         run: |
           python -m pytest -v -s \
             --junitxml=test-results-stage3c12c4.xml \
-            tests/test_postgres_credit_ledger_rpcs_stage3c12c4.py
+            tests/test_credit_ledger_signer_stage3c12c3.py \
+            tests/test_credit_ledger_rpc_client_stage3c12c3.py \
+            tests/test_postgres_credit_ledger_rpcs_stage3c12c4.py \
+            tests/test_postgres_credit_ledger_client_stage3c12c3.py
 
       - name: Upload Stage 3C.1.2C.4 JUnit artifact
         if: always()
