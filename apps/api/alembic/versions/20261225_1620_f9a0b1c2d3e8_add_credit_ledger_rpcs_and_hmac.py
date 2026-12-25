@@ -154,6 +154,13 @@ def upgrade() -> None:
     # which they hold explicit EXECUTE. Schema USAGE grants zero table/key access.
     op.execute("GRANT USAGE ON SCHEMA billing_ledger TO aptlyst_app")
     op.execute("GRANT USAGE ON SCHEMA billing_ledger TO aptlyst_billing")
+    # Least-privilege grant so SECURITY DEFINER RPCs owned by aptlyst_migrator can
+    # acquire Level 1 FOR UPDATE row locks and validate organization ownership on
+    # public.organization_billing_periods without modifying business columns.
+    op.execute(
+        "GRANT SELECT (id, organization_id), UPDATE (id) "
+        "ON public.organization_billing_periods TO aptlyst_migrator"
+    )
 
     # ------------------------------------------------------------------
     # 3. Resolve pgcrypto without relocating an existing installation,
@@ -2282,8 +2289,12 @@ def downgrade() -> None:
     op.execute("DROP FUNCTION IF EXISTS billing_ledger._hmac_sha256_bytes(bytea, bytea)")
     op.execute("DROP FUNCTION IF EXISTS billing_ledger._sha256_hex(text)")
 
-    # Drop HMAC key table and revoke schema USAGE granted by this migration
+    # Drop HMAC key table and revoke schema/table grants added by this migration
     # (never drop pgcrypto, shared schemas, or custom roles)
     op.execute("DROP TABLE IF EXISTS billing_ledger.hmac_keys")
+    op.execute(
+        "REVOKE SELECT (id, organization_id), UPDATE (id) "
+        "ON public.organization_billing_periods FROM aptlyst_migrator"
+    )
     op.execute("REVOKE USAGE ON SCHEMA billing_ledger FROM aptlyst_app")
     op.execute("REVOKE USAGE ON SCHEMA billing_ledger FROM aptlyst_billing")
