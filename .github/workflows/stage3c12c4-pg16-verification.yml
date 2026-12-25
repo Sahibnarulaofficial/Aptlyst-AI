@@ -1,6 +1,9 @@
 name: Stage 3C.1.2C.4 — Isolated PostgreSQL 16 Verification
 
 on:
+  push:
+    branches:
+      - implementation/stage3c12b-credit-ledger-foundation
   workflow_dispatch:
 
 permissions:
