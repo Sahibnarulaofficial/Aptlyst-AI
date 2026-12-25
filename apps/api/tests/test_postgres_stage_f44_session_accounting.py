@@ -65,10 +65,17 @@ async def _seed_org_and_bot(
     await session.execute(
         text(
             "INSERT INTO subscriptions "
-            "(id, organization_id, plan_tier, status, environment, current_period_start, current_period_end) "
-            "VALUES (:id, :org, 'starter', 'active', 'test', :ps, :pe)"
+            "(id, organization_id, provider, provider_customer_id, merchant_account_id, "
+            "plan_tier, status, environment, current_period_start, current_period_end) "
+            "VALUES (:id, :org, 'razorpay', :pcid, 'default', 'starter', 'active', 'test', :ps, :pe)"
         ),
-        {"id": sub_id, "org": org_id, "ps": now - timedelta(days=1), "pe": now + timedelta(days=30)},
+        {
+            "id": sub_id,
+            "org": org_id,
+            "pcid": f"cust_{sub_id.hex[:12]}",
+            "ps": now - timedelta(days=1),
+            "pe": now + timedelta(days=30),
+        },
     )
     await session.execute(
         text(
