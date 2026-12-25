@@ -47,7 +47,7 @@ async def pg16_session_factory():
 
 
 def test_pg16_byok_migration_downgrade_and_reupgrade() -> None:
-    """Verify Alembic downgrade d7e8f9a0b1c6 -> c6d7e8f9a0b5 -> b5c6d7e8f9a4 and clean re-upgrade."""
+    """Verify Alembic downgrade e8f9a0b1c2d7 -> c6d7e8f9a0b5 -> b5c6d7e8f9a4 and clean re-upgrade."""
     engine, _, _ = resolve_verified_pg_engine()
     cfg = AlembicConfig("alembic.ini")
     try:
@@ -56,7 +56,7 @@ def test_pg16_byok_migration_downgrade_and_reupgrade() -> None:
                 r[0]
                 for r in conn.execute(text("SELECT version_num FROM alembic_version")).fetchall()
             ]
-            assert versions == ["d7e8f9a0b1c6"]
+            assert versions == ["e8f9a0b1c2d7"]
 
         alembic_command.downgrade(cfg, "b5c6d7e8f9a4")
         with engine.connect() as conn:
@@ -71,7 +71,7 @@ def test_pg16_byok_migration_downgrade_and_reupgrade() -> None:
                 r[0]
                 for r in conn.execute(text("SELECT version_num FROM alembic_version")).fetchall()
             ]
-            assert versions == ["d7e8f9a0b1c6"]
+            assert versions == ["e8f9a0b1c2d7"]
             exists_after = conn.execute(
                 text("SELECT to_regclass('public.organization_ai_provider_keys')")
             ).scalar_one()
