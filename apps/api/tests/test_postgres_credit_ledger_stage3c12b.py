@@ -246,6 +246,7 @@ async def test_pg16_bidirectional_expiry_integrity_and_zero_balance_expiry(pg16_
             {"id": lc_exp_id, "org": org_id, "acct": acct_id, "bp": bp_id, "le": exp_id, "fp": "b" * 64},
         )
         await session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+        await session.execute(text("SET CONSTRAINTS ALL DEFERRED"))
 
     # 3. Zero-balance lifecycle expiry requires NO ledger row
     async with session.begin_nested():
