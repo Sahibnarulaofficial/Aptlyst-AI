@@ -161,6 +161,28 @@ def upgrade() -> None:
         "GRANT SELECT (id, organization_id), UPDATE (id) "
         "ON public.organization_billing_periods TO aptlyst_migrator"
     )
+    # public.organization_billing_periods has RLS enabled. Grant aptlyst_migrator
+    # strictly scoped SELECT/UPDATE policies so SECURITY DEFINER RPCs can acquire
+    # Level 1 FOR UPDATE locks (column-level GRANT still blocks all business columns).
+    op.execute(
+        """
+        CREATE POLICY aptlyst_migrator_select_billing_periods
+            ON public.organization_billing_periods
+            FOR SELECT
+            TO aptlyst_migrator
+            USING (true);
+        """
+    )
+    op.execute(
+        """
+        CREATE POLICY aptlyst_migrator_lock_billing_periods
+            ON public.organization_billing_periods
+            FOR UPDATE
+            TO aptlyst_migrator
+            USING (true)
+            WITH CHECK (true);
+        """
+    )
 
     # ------------------------------------------------------------------
     # 3. Resolve pgcrypto without relocating an existing installation,
@@ -2289,9 +2311,17 @@ def downgrade() -> None:
     op.execute("DROP FUNCTION IF EXISTS billing_ledger._hmac_sha256_bytes(bytea, bytea)")
     op.execute("DROP FUNCTION IF EXISTS billing_ledger._sha256_hex(text)")
 
-    # Drop HMAC key table and revoke schema/table grants added by this migration
+    # Drop HMAC key table and revoke schema/table grants and RLS policies added by this migration
     # (never drop pgcrypto, shared schemas, or custom roles)
     op.execute("DROP TABLE IF EXISTS billing_ledger.hmac_keys")
+    op.execute(
+        "DROP POLICY IF EXISTS aptlyst_migrator_lock_billing_periods "
+        "ON public.organization_billing_periods"
+    )
+    op.execute(
+        "DROP POLICY IF EXISTS aptlyst_migrator_select_billing_periods "
+        "ON public.organization_billing_periods"
+    )
     op.execute(
         "REVOKE SELECT (id, organization_id), UPDATE (id) "
         "ON public.organization_billing_periods FROM aptlyst_migrator"
