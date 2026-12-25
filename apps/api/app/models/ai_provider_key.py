@@ -12,6 +12,7 @@ from sqlalchemy import (
     Index,
     LargeBinary,
     String,
+    UniqueConstraint,
     func,
     text,
 )
@@ -84,6 +85,12 @@ class OrganizationAIProviderKey(Base):
         )
 
     __table_args__ = (
+        UniqueConstraint(
+            "id",
+            "organization_id",
+            "provider",
+            name="uq_org_ai_provider_keys_identity",
+        ),
         CheckConstraint(
             "provider IN ('openai', 'gemini', 'claude')",
             name="ck_org_ai_provider_keys_provider",

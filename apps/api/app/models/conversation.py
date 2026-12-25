@@ -92,6 +92,12 @@ class Conversation(Base):
     )
 
     __table_args__ = (
+        UniqueConstraint(
+            "id",
+            "organization_id",
+            "chatbot_id",
+            name="uq_conversations_identity",
+        ),
         ForeignKeyConstraint(
             ["chatbot_id", "organization_id"],
             ["chatbots.id", "chatbots.organization_id"],

@@ -1,0 +1,100 @@
+name: Stage F.3.1 — Isolated PostgreSQL 16 Verification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stagef31-pg16-verification:
+    name: Provider Config, Sessions & Account Discovery PG16 Verification (a0b1c2d3e4f9)
+    runs-on: ubuntu-latest
+    env:
+      ENVIRONMENT: test
+      RUN_SUPABASE_INTEGRATION_TESTS: "0"
+      REQUIRE_POSTGRES_TESTS: "1"
+      POSTGRES_TEST_URL: postgresql+asyncpg://aptlyst_ci_user:aptlyst_ci_password_secure@127.0.0.1:5432/aptlyst_ci_test
+      DATABASE_URL: postgresql+asyncpg://aptlyst_ci_user:aptlyst_ci_password_secure@127.0.0.1:5432/aptlyst_ci_test
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: aptlyst_ci_user
+          POSTGRES_PASSWORD: aptlyst_ci_password_secure
+          POSTGRES_DB: aptlyst_ci_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U aptlyst_ci_user -d aptlyst_ci_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "apps/api/requirements*.txt"
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r apps/api/requirements.txt
+          pip install -r apps/api/requirements-dev.txt
+
+      - name: Provision dummy Supabase roles (anon, authenticated, service_role)
+        working-directory: apps/api
+        run: |
+          python - <<'PY'
+          from sqlalchemy import text
+          from tests.postgres_test_guard import resolve_verified_pg_engine
+
+          engine, _, _ = resolve_verified_pg_engine()
+          try:
+              with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+                  for role in ("anon", "authenticated", "service_role"):
+                      exists = conn.execute(
+                          text("SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = :r"),
+                          {"r": role},
+                      ).scalar()
+                      if not exists:
+                          conn.execute(text(f"CREATE ROLE {role} NOLOGIN;"))
+                          print(f"Provisioned role: {role} (NOLOGIN)")
+          finally:
+              engine.dispose()
+          PY
+
+      - name: Verify upgrade, downgrade, re-upgrade lifecycle (f9a0b1c2d3e8 <-> a0b1c2d3e4f9)
+        working-directory: apps/api
+        run: |
+          python -m alembic upgrade f9a0b1c2d3e8
+          python -m alembic current
+          python -m alembic upgrade a0b1c2d3e4f9
+          python -m alembic current
+          python -m alembic downgrade f9a0b1c2d3e8
+          python -m alembic current
+          python -m alembic upgrade a0b1c2d3e4f9
+          python -m alembic heads
+
+      - name: Run Stage F.3.1 PostgreSQL 16 verification suite
+        working-directory: apps/api
+        run: |
+          python -m pytest -v \
+            --junitxml=test-results-stagef31.xml \
+            tests/test_stage_f3_schema_models.py \
+            tests/test_postgres_stage_f3_schema.py
+
+      - name: Upload Stage F.3.1 JUnit artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-stagef31
+          path: apps/api/test-results-stagef31.xml
+          if-no-files-found: warn
