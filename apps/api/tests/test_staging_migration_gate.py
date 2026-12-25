@@ -267,10 +267,10 @@ def test_validate_alembic_graph_offline_success() -> None:
     script_loc = api_dir / "alembic"
 
     pending = validate_alembic_graph(ini_path, script_loc)
-    assert EXPECTED_HEAD_REV == "d7e8f9a0b1c6"
+    assert EXPECTED_HEAD_REV == "e8f9a0b1c2d7"
     assert pending == EXPECTED_PENDING_CHAIN
     assert pending[0] == "b2c3d4e5f6a1"
-    assert pending[-1] == "d7e8f9a0b1c6"
+    assert pending[-1] == "e8f9a0b1c2d7"
 
 
 def test_validate_alembic_graph_offline_missing_file() -> None:
