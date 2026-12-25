@@ -209,7 +209,7 @@ def _sqlstate(exc: DBAPIError) -> str | None:
 
 def _pg_clock_epoch(conn) -> float:
     return float(
-        conn.execute(text("SELECT pg_catalog.extract(epoch FROM pg_catalog.clock_timestamp())")).scalar_one()
+        conn.execute(text("SELECT EXTRACT(epoch FROM pg_catalog.clock_timestamp())")).scalar_one()
     )
 
 
