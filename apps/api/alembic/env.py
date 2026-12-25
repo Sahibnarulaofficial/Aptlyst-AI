@@ -46,6 +46,11 @@ from app.models.payment import (  # noqa: F401
     CustomerProvisionStatus,
     PaymentReconciliation,
 )
+from app.models.credit_ledger import (  # noqa: F401
+    CreditAccount,
+    CreditAccountLifecycleEvent,
+    CreditLedgerEntry,
+)
 
 config = context.config
 config.set_main_option("sqlalchemy.url", settings.database_url)

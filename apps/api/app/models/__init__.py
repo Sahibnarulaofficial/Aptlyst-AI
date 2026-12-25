@@ -20,6 +20,7 @@ MODEL_MODULE_NAMES: tuple[str, ...] = (
     "app.models.subscription",
     "app.models.payment",
     "app.models.ai_provider_key",
+    "app.models.credit_ledger",
 )
 
 
