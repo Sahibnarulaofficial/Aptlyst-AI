@@ -183,6 +183,9 @@ def upgrade() -> None:
                 RAISE EXCEPTION 'Unsafe or unresolvable pgcrypto schema: %', v_ext_schema;
             END IF;
 
+            -- Only aptlyst_migrator (SECURITY DEFINER owner) needs USAGE on the pgcrypto schema.
+            EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA %I TO aptlyst_migrator', v_ext_schema);
+
             EXECUTE pg_catalog.format(
                 $fn$
                 CREATE OR REPLACE FUNCTION billing_ledger._sha256_hex(p_input text)
