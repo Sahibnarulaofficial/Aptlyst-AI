@@ -156,6 +156,16 @@ async def test_pg16_append_only_triggers_block_update_delete_truncate(pg16_tx_se
         ),
         {"id": acct_id, "org": org_id, "bp": bp_id},
     )
+    # Seed 50 available credits so expiry=50 passes C.2's BEFORE INSERT validator
+    # and reaches the deferred 1:1 expiry/lifecycle constraint trigger.
+    await session.execute(
+        text(
+            "INSERT INTO public.credit_ledger_entries "
+            "(id, credit_account_id, organization_id, billing_period_id, pool_type, entry_type, amount_credits, idempotency_key) "
+            "VALUES (:id, :acct, :org, :bp, 'trial', 'trial_grant', 50, 'g-exp-seed')"
+        ),
+        {"id": uuid.uuid4(), "acct": acct_id, "org": org_id, "bp": bp_id},
+    )
     await session.execute(
         text(
             "INSERT INTO public.credit_ledger_entries "
@@ -207,6 +217,16 @@ async def test_pg16_bidirectional_expiry_integrity_and_zero_balance_expiry(pg16_
             "VALUES (:id, :org, :bp, 'trial')"
         ),
         {"id": acct_id, "org": org_id, "bp": bp_id},
+    )
+    # Seed 50 available credits so expiry=50 passes C.2's BEFORE INSERT validator
+    # and reaches the deferred 1:1 expiry/lifecycle constraint trigger.
+    await session.execute(
+        text(
+            "INSERT INTO public.credit_ledger_entries "
+            "(id, credit_account_id, organization_id, billing_period_id, pool_type, entry_type, amount_credits, idempotency_key) "
+            "VALUES (:id, :acct, :org, :bp, 'trial', 'trial_grant', 50, 'g-exp-seed')"
+        ),
+        {"id": uuid.uuid4(), "acct": acct_id, "org": org_id, "bp": bp_id},
     )
 
     # 1. Orphan positive expiry MUST fail when deferred constraints are evaluated
@@ -287,8 +307,8 @@ async def test_pg16_cross_org_fk_and_duplicate_reversal_rejected(pg16_tx_session
         {"id": grant_id, "acct": acct_a, "org": org_a, "bp": bp_a},
     )
 
-    # Cross-org ledger insert rejected by composite FK
-    with pytest.raises(IntegrityError):
+    # Cross-org ledger insert rejected by C.2 BEFORE INSERT validator (defense-in-depth before FK)
+    with pytest.raises(DBAPIError) as cross_exc:
         async with session.begin_nested():
             await session.execute(
                 text(
@@ -298,8 +318,10 @@ async def test_pg16_cross_org_fk_and_duplicate_reversal_rejected(pg16_tx_session
                 ),
                 {"id": uuid.uuid4(), "acct": acct_a, "org_b": org_b, "bp_b": bp_b},
             )
+    assert "Credit account identity not found" in str(cross_exc.value)
 
-    # First reversal succeeds; second reversal rejected by uq_credit_ledger_single_reversal
+    # First reversal succeeds; add 100 more so second reversal passes balance check
+    # and is rejected specifically by uq_credit_ledger_single_reversal.
     async with session.begin_nested():
         await session.execute(
             text(
@@ -310,6 +332,14 @@ async def test_pg16_cross_org_fk_and_duplicate_reversal_rejected(pg16_tx_session
             ),
             {"id": uuid.uuid4(), "acct": acct_a, "org": org_a, "bp": bp_a, "tgt": grant_id},
         )
+    await session.execute(
+        text(
+            "INSERT INTO public.credit_ledger_entries "
+            "(id, credit_account_id, organization_id, billing_period_id, pool_type, entry_type, amount_credits, idempotency_key) "
+            "VALUES (:id, :acct, :org, :bp, 'trial', 'trial_grant', 100, 'g-a-buf')"
+        ),
+        {"id": uuid.uuid4(), "acct": acct_a, "org": org_a, "bp": bp_a},
+    )
 
     with pytest.raises(IntegrityError):
         async with session.begin_nested():
