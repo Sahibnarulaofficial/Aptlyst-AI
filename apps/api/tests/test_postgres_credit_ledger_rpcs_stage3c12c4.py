@@ -359,7 +359,7 @@ def test_02_catalog_security_and_effective_privileges(pg16_engine, migrated_keys
         # Every function in billing_ledger must be owned by aptlyst_migrator, SECURITY DEFINER, search_path=''
         fns = conn.execute(
             text(
-                "SELECT p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid) AS args, "
+                "SELECT p.oid, p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid) AS args, "
                 "       pg_catalog.pg_get_userbyid(p.proowner) AS owner, p.prosecdef, p.proconfig "
                 "FROM pg_catalog.pg_proc p "
                 "JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
@@ -375,22 +375,22 @@ def test_02_catalog_security_and_effective_privileges(pg16_engine, migrated_keys
                 cfg.replace('"', "").replace(" ", "") == "search_path=" for cfg in fn.proconfig
             ), f"{fn.proname} bad proconfig={fn.proconfig}"
 
-        # Exact EXECUTE privilege matrix via has_function_privilege
+        # Exact EXECUTE privilege matrix via has_function_privilege(role, oid, 'EXECUTE')
         for fn in fns:
             sig = f"billing_ledger.{fn.proname}({fn.args})"
             for bad_role in ("anon", "authenticated", "service_role"):
                 assert conn.execute(
-                    text("SELECT pg_catalog.has_function_privilege(:r, :s, 'EXECUTE')"),
-                    {"r": bad_role, "s": sig},
+                    text("SELECT pg_catalog.has_function_privilege(:r, :o, 'EXECUTE')"),
+                    {"r": bad_role, "o": fn.oid},
                 ).scalar_one() is False, f"{bad_role} unexpectedly has EXECUTE on {sig}"
 
             app_exec = conn.execute(
-                text("SELECT pg_catalog.has_function_privilege('aptlyst_app', :s, 'EXECUTE')"),
-                {"s": sig},
+                text("SELECT pg_catalog.has_function_privilege('aptlyst_app', :o, 'EXECUTE')"),
+                {"o": fn.oid},
             ).scalar_one()
             bill_exec = conn.execute(
-                text("SELECT pg_catalog.has_function_privilege('aptlyst_billing', :s, 'EXECUTE')"),
-                {"s": sig},
+                text("SELECT pg_catalog.has_function_privilege('aptlyst_billing', :o, 'EXECUTE')"),
+                {"o": fn.oid},
             ).scalar_one()
             if fn.proname in RUNTIME_RPCS:
                 assert app_exec is True and bill_exec is False, f"Bad grants on {sig}"

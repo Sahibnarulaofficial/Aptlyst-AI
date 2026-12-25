@@ -335,10 +335,10 @@ def upgrade() -> None:
             v_text  text;
         BEGIN
             v_bytes := billing_ledger._b64url_decode_strict(p_input);
-            v_text := pg_catalog.convert_from(v_bytes, 'UTF8');
-            IF pg_catalog.strpos(v_text, pg_catalog.chr(0)) > 0 THEN
+            IF POSITION(pg_catalog.decode('00', 'hex') IN v_bytes) > 0 THEN
                 RAISE EXCEPTION 'Invalid token segment: contains NUL byte';
             END IF;
+            v_text := pg_catalog.convert_from(v_bytes, 'UTF8');
             RETURN v_text;
         END;
         $$;
@@ -494,10 +494,10 @@ def upgrade() -> None:
             END IF;
 
             v_payload_bytes := billing_ledger._b64url_decode_strict(v_segments[3]);
-            v_payload_text := pg_catalog.convert_from(v_payload_bytes, 'UTF8');
-            IF pg_catalog.strpos(v_payload_text, pg_catalog.chr(0)) > 0 THEN
+            IF POSITION(pg_catalog.decode('00', 'hex') IN v_payload_bytes) > 0 THEN
                 RAISE EXCEPTION 'Billing auth token payload contains NUL byte';
             END IF;
+            v_payload_text := pg_catalog.convert_from(v_payload_bytes, 'UTF8');
 
             v_mac_bytes := billing_ledger._b64url_decode_strict(v_segments[4]);
             IF pg_catalog.octet_length(v_mac_bytes) <> 32 THEN
