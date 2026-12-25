@@ -764,27 +764,36 @@ def test_04_all_11_rpcs_lifecycle_invariants_and_idempotency(pg16_engine, migrat
         ).scalar_one()
         assert fin_type == "release_and_expire"
 
-        # Verify read RPCs (deterministic ordering)
+        # Verify read RPCs (exact multiset + deterministic ordering by created_at ASC, id ASC)
         rd_l = _read_token(rd_kid, rd_sec, "list_ledger", org_id, acct_id, bp_id, pool, 50, 0, exp)
         ledger_rows = conn.execute(
-            text("SELECT entry_type, amount_credits FROM billing_ledger.list_credit_ledger_entries(:o, :ac, :b, :p, 50, 0, :t)"),
+            text("SELECT id, created_at, entry_type, amount_credits FROM billing_ledger.list_credit_ledger_entries(:o, :ac, :b, :p, 50, 0, :t)"),
             {"o": org_id, "ac": acct_id, "b": bp_id, "p": pool, "t": rd_l},
         ).all()
-        assert [r.entry_type for r in ledger_rows] == [
+        assert sorted(r.entry_type for r in ledger_rows) == sorted([
             "trial_grant", "renewal_grant", "reserve", "consume", "release",
             "overrun", "reversal", "expiry", "release_and_expire",
-        ]
+        ])
+        keys_ledger = [(r.created_at, r.id) for r in ledger_rows]
+        assert keys_ledger == sorted(keys_ledger)
+        ledger_rows_repeat = conn.execute(
+            text("SELECT id, created_at, entry_type, amount_credits FROM billing_ledger.list_credit_ledger_entries(:o, :ac, :b, :p, 50, 0, :t)"),
+            {"o": org_id, "ac": acct_id, "b": bp_id, "p": pool, "t": rd_l},
+        ).all()
+        assert [r.id for r in ledger_rows_repeat] == [r.id for r in ledger_rows]
 
         rd_ev = _read_token(rd_kid, rd_sec, "list_lifecycle", org_id, acct_id, bp_id, pool, 50, 0, exp)
         ev_rows = conn.execute(
-            text("SELECT event_type, new_status, expired_amount FROM billing_ledger.list_credit_lifecycle_events(:o, :ac, :b, :p, 50, 0, :t)"),
+            text("SELECT id, created_at, event_type, new_status, expired_amount FROM billing_ledger.list_credit_lifecycle_events(:o, :ac, :b, :p, 50, 0, :t)"),
             {"o": org_id, "ac": acct_id, "b": bp_id, "p": pool, "t": rd_ev},
         ).all()
-        assert [(r.event_type, r.new_status, r.expired_amount) for r in ev_rows] == [
+        assert sorted((r.event_type, r.new_status, r.expired_amount) for r in ev_rows) == sorted([
             ("provisioned", "active", 0),
             ("expired_to_closing", "closing", 50),
             ("closed_on_final_settlement", "closed", 0),
-        ]
+        ])
+        keys_ev = [(r.created_at, r.id) for r in ev_rows]
+        assert keys_ev == sorted(keys_ev)
 
         conn.execute(text("RESET ROLE"))
         acct_final = conn.execute(
