@@ -996,3 +996,221 @@ def test_06_multi_session_concurrency_and_lock_behavior(pg16_engine, migrated_ke
         d2 = pool_exec.submit(_deadlock_worker, c2_id, c1_id)
         dcodes = {d1.result(), d2.result()}
     assert "40P01" in dcodes, f"Expected real PG16 40P01 deadlock detection, got {dcodes}"
+
+
+# ---------------------------------------------------------------------------
+# 7. Direct-write privilege denial (INSERT / UPDATE / DELETE) across all
+#    5 roles and all 4 protected tables + aptlyst_migrator scope audit
+# ---------------------------------------------------------------------------
+def test_07_direct_write_privilege_denial_and_migrator_scope(pg16_engine, migrated_keys) -> None:
+    org_id, bp_id, actor_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    pool = "managed_trial"
+    rt_kid, _, rt_sec = migrated_keys["rt_active"]
+    ad_kid, _, ad_sec = migrated_keys["ad_active"]
+    protected_roles = ("aptlyst_app", "aptlyst_billing", "anon", "authenticated", "service_role")
+    protected_tables = (
+        "public.credit_accounts",
+        "public.credit_ledger_entries",
+        "public.credit_account_lifecycle_events",
+        "billing_ledger.hmac_keys",
+    )
+
+    with pg16_engine.begin() as conn:
+        _seed_org_period(conn, org_id, bp_id)
+        exp = int(_pg_clock_epoch(conn)) + 45
+
+        # Seed real rows via approved RPCs so UPDATE/DELETE target existing rows
+        conn.execute(text("SET LOCAL ROLE aptlyst_billing"))
+        acct_id = conn.execute(
+            text("SELECT id FROM billing_ledger.provision_credit_account(:o, :b, :p, 'dw-prov', :a, :t)"),
+            {"o": org_id, "b": bp_id, "p": pool, "a": actor_id,
+             "t": _admin_token(ad_kid, ad_sec, "provision", org_id, None, bp_id, pool, None, "dw-prov", exp, None, None, actor_id)},
+        ).scalar_one()
+        ledger_id = conn.execute(
+            text("SELECT id FROM billing_ledger.grant_trial_credits(:o, :ac, :b, :p, 100, 'dw-gt', 'seed', :a, :t)"),
+            {"o": org_id, "ac": acct_id, "b": bp_id, "p": pool, "a": actor_id,
+             "t": _admin_token(ad_kid, ad_sec, "trial_grant", org_id, acct_id, bp_id, pool, 100, "dw-gt", exp, None, "seed", actor_id)},
+        ).scalar_one()
+        conn.execute(text("RESET ROLE"))
+        lifecycle_id = conn.execute(
+            text("SELECT id FROM public.credit_account_lifecycle_events WHERE credit_account_id = :a LIMIT 1"),
+            {"a": acct_id},
+        ).scalar_one()
+
+        # Catalog check: zero table or column privileges for all 5 roles on all 4 tables
+        for role in protected_roles:
+            for tbl in protected_tables:
+                for priv in ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"):
+                    assert conn.execute(
+                        text("SELECT pg_catalog.has_table_privilege(:r, :t, :p)"),
+                        {"r": role, "t": tbl, "p": priv},
+                    ).scalar_one() is False, f"{role} has {priv} on {tbl}"
+                for cpriv in ("SELECT", "INSERT", "UPDATE"):
+                    assert conn.execute(
+                        text("SELECT pg_catalog.has_any_column_privilege(:r, :t, :p)"),
+                        {"r": role, "t": tbl, "p": cpriv},
+                    ).scalar_one() is False, f"{role} has column {cpriv} on {tbl}"
+
+        # Runtime SET LOCAL ROLE direct INSERT / UPDATE / DELETE must all fail with 42501
+        fake_id = uuid.uuid4()
+        write_stmts = {
+            "public.credit_accounts": {
+                "INSERT": (
+                    "INSERT INTO public.credit_accounts (id, organization_id, billing_period_id, pool_type) "
+                    "VALUES (:fid, :o, :b, 'managed_trial')",
+                    {"fid": fake_id, "o": org_id, "b": bp_id},
+                ),
+                "UPDATE": (
+                    "UPDATE public.credit_accounts SET granted_credits = 999999 WHERE id = :id",
+                    {"id": acct_id},
+                ),
+                "DELETE": (
+                    "DELETE FROM public.credit_accounts WHERE id = :id",
+                    {"id": acct_id},
+                ),
+            },
+            "public.credit_ledger_entries": {
+                "INSERT": (
+                    "INSERT INTO public.credit_ledger_entries "
+                    "(id, credit_account_id, organization_id, billing_period_id, pool_type, entry_type, amount_credits, idempotency_key) "
+                    "VALUES (:fid, :ac, :o, :b, 'managed_trial', 'trial_grant', 1, 'dw-bad')",
+                    {"fid": fake_id, "ac": acct_id, "o": org_id, "b": bp_id},
+                ),
+                "UPDATE": (
+                    "UPDATE public.credit_ledger_entries SET amount_credits = 999999 WHERE id = :id",
+                    {"id": ledger_id},
+                ),
+                "DELETE": (
+                    "DELETE FROM public.credit_ledger_entries WHERE id = :id",
+                    {"id": ledger_id},
+                ),
+            },
+            "public.credit_account_lifecycle_events": {
+                "INSERT": (
+                    "INSERT INTO public.credit_account_lifecycle_events "
+                    "(id, organization_id, credit_account_id, billing_period_id, pool_type, event_type, new_status, idempotency_key, context_fingerprint, auth_key_id, actor_role) "
+                    "VALUES (:fid, :o, :ac, :b, 'managed_trial', 'provisioned', 'active', 'dw-bad-ev', '0', 'k', 'r')",
+                    {"fid": fake_id, "o": org_id, "ac": acct_id, "b": bp_id},
+                ),
+                "UPDATE": (
+                    "UPDATE public.credit_account_lifecycle_events SET new_status = 'closed' WHERE id = :id",
+                    {"id": lifecycle_id},
+                ),
+                "DELETE": (
+                    "DELETE FROM public.credit_account_lifecycle_events WHERE id = :id",
+                    {"id": lifecycle_id},
+                ),
+            },
+            "billing_ledger.hmac_keys": {
+                "INSERT": (
+                    "INSERT INTO billing_ledger.hmac_keys "
+                    "(key_id, audience, secret_bytes, status, not_before) "
+                    "VALUES ('dw_bad_key', 'aptlyst-billing-runtime', pg_catalog.decode('0000000000000000000000000000000000000000000000000000000000000000', 'hex'), 'active', pg_catalog.now())",
+                    {},
+                ),
+                "UPDATE": (
+                    "UPDATE billing_ledger.hmac_keys SET status = 'revoked', revoked_at = pg_catalog.now() WHERE key_id = :k",
+                    {"k": rt_kid},
+                ),
+                "DELETE": (
+                    "DELETE FROM billing_ledger.hmac_keys WHERE key_id = :k",
+                    {"k": rt_kid},
+                ),
+            },
+        }
+
+        for role in protected_roles:
+            for tbl in protected_tables:
+                for op_name, (sql_stmt, params) in write_stmts[tbl].items():
+                    sp = conn.begin_nested()
+                    try:
+                        conn.execute(text(f"SET LOCAL ROLE {role}"))
+                        with pytest.raises(DBAPIError) as exc:
+                            conn.execute(text(sql_stmt), params)
+                        assert _sqlstate(exc.value) == "42501", (
+                            f"{role} {op_name} on {tbl} raised {_sqlstate(exc.value)} instead of 42501"
+                        )
+                    finally:
+                        sp.rollback()
+
+        # Verify aptlyst_migrator least-privilege attributes, memberships, and scoped grants
+        role_rows = conn.execute(
+            text(
+                "SELECT rolname, rolsuper, rolcreatedb, rolcreaterole, rolinherit, rolbypassrls "
+                "FROM pg_catalog.pg_roles "
+                "WHERE rolname IN ('aptlyst_migrator', 'aptlyst_app', 'aptlyst_billing')"
+            )
+        ).all()
+        assert len(role_rows) == 3
+        for r in role_rows:
+            assert (r.rolsuper, r.rolcreatedb, r.rolcreaterole, r.rolinherit, r.rolbypassrls) == (
+                False, False, False, False, False
+            ), f"Unexpected attributes for {r.rolname}: {r}"
+
+        # No unintended memberships between our 3 custom roles
+        memberships = conn.execute(
+            text(
+                "SELECT r.rolname AS role, m.rolname AS member "
+                "FROM pg_catalog.pg_auth_members am "
+                "JOIN pg_catalog.pg_roles r ON r.oid = am.roleid "
+                "JOIN pg_catalog.pg_roles m ON m.oid = am.member "
+                "WHERE m.rolname IN ('aptlyst_migrator', 'aptlyst_app', 'aptlyst_billing') "
+                "   OR r.rolname IN ('aptlyst_migrator', 'aptlyst_app', 'aptlyst_billing')"
+            )
+        ).all()
+        assert memberships == [], f"Unexpected role memberships: {memberships}"
+
+        # Scoped column privileges on public.organization_billing_periods for aptlyst_migrator
+        assert conn.execute(text("SELECT pg_catalog.has_column_privilege('aptlyst_migrator', 'public.organization_billing_periods', 'id', 'SELECT')")).scalar_one() is True
+        assert conn.execute(text("SELECT pg_catalog.has_column_privilege('aptlyst_migrator', 'public.organization_billing_periods', 'organization_id', 'SELECT')")).scalar_one() is True
+        assert conn.execute(text("SELECT pg_catalog.has_column_privilege('aptlyst_migrator', 'public.organization_billing_periods', 'id', 'UPDATE')")).scalar_one() is True
+        assert conn.execute(text("SELECT pg_catalog.has_column_privilege('aptlyst_migrator', 'public.organization_billing_periods', 'monthly_token_quota', 'UPDATE')")).scalar_one() is False
+        assert conn.execute(text("SELECT pg_catalog.has_column_privilege('aptlyst_migrator', 'public.organization_billing_periods', 'plan_tier', 'UPDATE')")).scalar_one() is False
+        assert conn.execute(text("SELECT pg_catalog.has_table_privilege('aptlyst_migrator', 'public.organization_billing_periods', 'INSERT')")).scalar_one() is False
+        assert conn.execute(text("SELECT pg_catalog.has_table_privilege('aptlyst_migrator', 'public.organization_billing_periods', 'DELETE')")).scalar_one() is False
+
+        # Runtime proof: aptlyst_migrator cannot update business column monthly_token_quota
+        sp = conn.begin_nested()
+        try:
+            conn.execute(text("SET LOCAL ROLE aptlyst_migrator"))
+            with pytest.raises(DBAPIError) as exc:
+                conn.execute(
+                    text("UPDATE public.organization_billing_periods SET monthly_token_quota = 999 WHERE id = :id"),
+                    {"id": bp_id},
+                )
+            assert _sqlstate(exc.value) == "42501"
+        finally:
+            sp.rollback()
+
+        # Verify pgcrypto schema USAGE is granted to aptlyst_migrator and NOT to runtime/billing roles
+        ext_schema = conn.execute(
+            text(
+                "SELECT n.nspname FROM pg_catalog.pg_extension e "
+                "JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace "
+                "WHERE e.extname = 'pgcrypto'"
+            )
+        ).scalar_one()
+        assert conn.execute(
+            text("SELECT pg_catalog.has_schema_privilege('aptlyst_migrator', :s, 'USAGE')"),
+            {"s": ext_schema},
+        ).scalar_one() is True
+        for role in ("aptlyst_app", "aptlyst_billing"):
+            assert conn.execute(
+                text("SELECT pg_catalog.has_schema_privilege(:r, :s, 'USAGE')"),
+                {"r": role, "s": ext_schema},
+            ).scalar_one() is False
+
+        # Verify approved RPC still works and seeded counters were untouched by denied writes
+        conn.execute(text("SET LOCAL ROLE aptlyst_app"))
+        res_tok = _runtime_token(rt_kid, rt_sec, "reserve", org_id, acct_id, bp_id, pool, 10, "dw-ok-res", exp, None, "groq", "m1", "v1")
+        conn.execute(
+            text("SELECT id FROM billing_ledger.reserve_credits(:o, :ac, :b, :p, 10, 'dw-ok-res', NULL, 'groq', 'm1', 'v1', :t)"),
+            {"o": org_id, "ac": acct_id, "b": bp_id, "p": pool, "t": res_tok},
+        )
+        conn.execute(text("RESET ROLE"))
+        acct_after = conn.execute(
+            text("SELECT granted_credits, reserved_credits, consumed_credits, expired_credits FROM public.credit_accounts WHERE id = :id"),
+            {"id": acct_id},
+        ).one()
+        assert (acct_after.granted_credits, acct_after.reserved_credits, acct_after.consumed_credits, acct_after.expired_credits) == (100, 10, 0, 0)
+

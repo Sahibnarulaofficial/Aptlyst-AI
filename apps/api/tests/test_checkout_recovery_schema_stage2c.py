@@ -412,7 +412,7 @@ def test_s2c_migration_metadata_and_single_linear_head() -> None:
     )
     assert res.returncode == 0, f"alembic heads failed:\n{res.stderr}"
     heads = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-    assert heads == ["e8f9a0b1c2d7 (head)"]
+    assert heads == ["f9a0b1c2d3e8 (head)"]
 
 
 def test_s2c_offline_upgrade_ddl_generation() -> None:

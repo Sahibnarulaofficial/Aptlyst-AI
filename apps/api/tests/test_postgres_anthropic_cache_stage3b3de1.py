@@ -116,7 +116,7 @@ async def _seed_org_period_task(session_factory, created_orgs: list[uuid.UUID]):
 
 
 def test_pg16_cache_creation_migration_downgrade_backfill_and_reupgrade() -> None:
-    """Verify downgrade to c6d7e8f9a0b5, historical row backfill (0 / NULL), and re-upgrade to e8f9a0b1c2d7."""
+    """Verify downgrade to c6d7e8f9a0b5, historical row backfill (0 / NULL), and re-upgrade to f9a0b1c2d3e8."""
     engine, _, _ = resolve_verified_pg_engine()
     cfg = AlembicConfig("alembic.ini")
     org_id = uuid.uuid4()
@@ -130,7 +130,7 @@ def test_pg16_cache_creation_migration_downgrade_backfill_and_reupgrade() -> Non
                 r[0]
                 for r in conn.execute(text("SELECT version_num FROM alembic_version")).fetchall()
             ]
-            assert versions == ["e8f9a0b1c2d7"]
+            assert versions == ["f9a0b1c2d3e8"]
 
         # Downgrade to c6d7e8f9a0b5
         alembic_command.downgrade(cfg, "c6d7e8f9a0b5")
@@ -171,14 +171,14 @@ def test_pg16_cache_creation_migration_downgrade_backfill_and_reupgrade() -> Non
                 {"id": attempt_id, "lease": uuid.uuid4()},
             )
 
-        # Re-upgrade to head (e8f9a0b1c2d7)
+        # Re-upgrade to head (f9a0b1c2d3e8)
         alembic_command.upgrade(cfg, "head")
         with engine.connect() as conn:
             versions = [
                 r[0]
                 for r in conn.execute(text("SELECT version_num FROM alembic_version")).fetchall()
             ]
-            assert versions == ["e8f9a0b1c2d7"]
+            assert versions == ["f9a0b1c2d3e8"]
             log_row = conn.execute(
                 text(
                     "SELECT cached_prompt_tokens, cache_creation_5m_prompt_tokens, cache_creation_1h_prompt_tokens "

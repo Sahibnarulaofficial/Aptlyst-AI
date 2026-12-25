@@ -85,7 +85,7 @@ def test_pg16_credit_ledger_migration_downgrade_and_reupgrade() -> None:
         alembic_command.upgrade(cfg, "head")
         with engine.connect() as conn:
             ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert ver == "e8f9a0b1c2d7"
+            assert ver == "f9a0b1c2d3e8"
             assert conn.execute(text("SELECT to_regclass('public.credit_accounts')")).scalar_one() == "credit_accounts"
             assert conn.execute(text("SELECT to_regclass('public.credit_ledger_entries')")).scalar_one() == "credit_ledger_entries"
             assert conn.execute(text("SELECT to_regclass('public.credit_account_lifecycle_events')")).scalar_one() == "credit_account_lifecycle_events"
