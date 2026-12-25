@@ -336,7 +336,7 @@ def upgrade() -> None:
         BEGIN
             v_bytes := billing_ledger._b64url_decode_strict(p_input);
             v_text := pg_catalog.convert_from(v_bytes, 'UTF8');
-            IF pg_catalog.position(pg_catalog.chr(0) IN v_text) > 0 THEN
+            IF pg_catalog.strpos(v_text, pg_catalog.chr(0)) > 0 THEN
                 RAISE EXCEPTION 'Invalid token segment: contains NUL byte';
             END IF;
             RETURN v_text;
@@ -495,7 +495,7 @@ def upgrade() -> None:
 
             v_payload_bytes := billing_ledger._b64url_decode_strict(v_segments[3]);
             v_payload_text := pg_catalog.convert_from(v_payload_bytes, 'UTF8');
-            IF pg_catalog.position(pg_catalog.chr(0) IN v_payload_text) > 0 THEN
+            IF pg_catalog.strpos(v_payload_text, pg_catalog.chr(0)) > 0 THEN
                 RAISE EXCEPTION 'Billing auth token payload contains NUL byte';
             END IF;
 
@@ -545,7 +545,7 @@ def upgrade() -> None:
                 RAISE EXCEPTION 'Invalid billing auth token expiry claim';
             END IF;
             v_exp_epoch := v_parts[11]::bigint;
-            v_now_epoch := pg_catalog.extract(epoch FROM v_clock_now);
+            v_now_epoch := EXTRACT(epoch FROM v_clock_now);
 
             IF v_exp_epoch::numeric < (v_now_epoch - 5) THEN
                 RAISE EXCEPTION 'Billing auth token has expired';
