@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   CreditCard,
   Zap,
@@ -19,12 +19,25 @@ import {
 } from 'lucide-react';
 import { useOrganization } from '@/lib/organization-context';
 import {
+  getBillingCredits,
+  getBillingSessions,
   getBillingSubscription,
+  getBillingTrial,
   createCheckoutSession,
   createBillingPortalSession,
   ApiError,
 } from '@/lib/api';
-import type { BillingSubscriptionOut, BillingPeriodOut } from '@/lib/types';
+import { isStaleOrgResponse } from '@/lib/billing-format';
+import { CreditsBalanceSection } from '@/components/billing/credits-balance-section';
+import { SessionsBalanceSection } from '@/components/billing/sessions-balance-section';
+import { TrialStatusSection } from '@/components/billing/trial-status-section';
+import type {
+  BillingCreditsOut,
+  BillingPeriodOut,
+  BillingSessionsOut,
+  BillingSubscriptionOut,
+  BillingTrialOut,
+} from '@/lib/types';
 
 function formatDate(isoString?: string | null): string {
   if (!isoString) return '—';
@@ -46,90 +59,177 @@ function formatTokens(num?: number | null): string {
   return num.toLocaleString();
 }
 
+function getErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof ApiError) return err.message;
+  if (err instanceof Error && err.message) return err.message;
+  return fallback;
+}
+
 export default function BillingPage() {
   const { currentOrg, isLoading: isOrgLoading } = useOrganization();
+  const orgId = currentOrg?.id;
+  const activeOrgIdRef = useRef<string | undefined>(orgId);
+  activeOrgIdRef.current = orgId;
 
   const [subscription, setSubscription] = useState<BillingSubscriptionOut | null>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(Boolean(currentOrg?.id));
+  const [isLoading, setIsLoading] = useState<boolean>(Boolean(orgId));
   const [fetchError, setFetchError] = useState<string | null>(null);
+
+  const [credits, setCredits] = useState<BillingCreditsOut | null>(null);
+  const [isCreditsLoading, setIsCreditsLoading] = useState<boolean>(Boolean(orgId));
+  const [creditsError, setCreditsError] = useState<string | null>(null);
+
+  const [sessions, setSessions] = useState<BillingSessionsOut | null>(null);
+  const [isSessionsLoading, setIsSessionsLoading] = useState<boolean>(Boolean(orgId));
+  const [sessionsError, setSessionsError] = useState<string | null>(null);
+
+  const [trial, setTrial] = useState<BillingTrialOut | null>(null);
+  const [isTrialLoading, setIsTrialLoading] = useState<boolean>(Boolean(orgId));
+  const [trialError, setTrialError] = useState<string | null>(null);
+
   const [actionError, setActionError] = useState<string | null>(null);
   const [isUpgrading, setIsUpgrading] = useState<boolean>(false);
   const [isPortalLoading, setIsPortalLoading] = useState<boolean>(false);
 
+  const creditsReqSeqRef = useRef(0);
+  const sessionsReqSeqRef = useRef(0);
+  const trialReqSeqRef = useRef(0);
+  const subReqSeqRef = useRef(0);
+
   // Synchronize state during render when organization changes (prevents stale leaks)
-  const [prevOrgId, setPrevOrgId] = useState(currentOrg?.id);
-  if (prevOrgId !== currentOrg?.id) {
-    setPrevOrgId(currentOrg?.id);
+  const [prevOrgId, setPrevOrgId] = useState(orgId);
+  if (prevOrgId !== orgId) {
+    setPrevOrgId(orgId);
     setSubscription(null);
     setFetchError(null);
+    setIsLoading(Boolean(orgId));
+    setCredits(null);
+    setCreditsError(null);
+    setIsCreditsLoading(Boolean(orgId));
+    setSessions(null);
+    setSessionsError(null);
+    setIsSessionsLoading(Boolean(orgId));
+    setTrial(null);
+    setTrialError(null);
+    setIsTrialLoading(Boolean(orgId));
     setActionError(null);
-    setIsLoading(Boolean(currentOrg?.id));
   }
 
-  // Load subscription details for the active organization
-  useEffect(() => {
-    if (!currentOrg?.id) {
-      return;
-    }
-
-    const orgId = currentOrg.id;
-    let ignore = false;
-
-    async function load(targetOrgId: string) {
-      setIsLoading(true);
-      setFetchError(null);
-      try {
-        const data = await getBillingSubscription(targetOrgId);
-        if (!ignore) {
-          setSubscription(data);
-        }
-      } catch (err: unknown) {
-        if (!ignore) {
-          setSubscription(null);
-          const message =
-            err instanceof ApiError
-              ? err.message
-              : err instanceof Error
-                ? err.message
-                : 'Failed to load billing information';
-          setFetchError(message);
-        }
-      } finally {
-        if (!ignore) {
-          setIsLoading(false);
-        }
-      }
-    }
-
-    load(orgId);
-
-    return () => {
-      ignore = true;
-    };
-  }, [currentOrg?.id]);
-
-  const orgId = currentOrg?.id;
-  const handleRetry = useCallback(async () => {
-    if (!orgId) return;
+  const loadSubscription = useCallback(async (targetOrgId: string) => {
+    const seq = ++subReqSeqRef.current;
     setIsLoading(true);
     setFetchError(null);
-    setActionError(null);
     try {
-      const data = await getBillingSubscription(orgId);
-      setSubscription(data);
+      const data = await getBillingSubscription(targetOrgId);
+      if (seq === subReqSeqRef.current && !isStaleOrgResponse(targetOrgId, activeOrgIdRef.current)) {
+        setSubscription(data);
+      }
     } catch (err: unknown) {
-      setSubscription(null);
-      const message =
-        err instanceof ApiError
-          ? err.message
-          : err instanceof Error
-            ? err.message
-            : 'Failed to load billing information';
-      setFetchError(message);
+      if (seq === subReqSeqRef.current && !isStaleOrgResponse(targetOrgId, activeOrgIdRef.current)) {
+        setSubscription(null);
+        setFetchError(getErrorMessage(err, 'Failed to load billing information'));
+      }
     } finally {
-      setIsLoading(false);
+      if (seq === subReqSeqRef.current && !isStaleOrgResponse(targetOrgId, activeOrgIdRef.current)) {
+        setIsLoading(false);
+      }
     }
-  }, [orgId]);
+  }, []);
+
+  const loadCredits = useCallback(async (targetOrgId: string) => {
+    const seq = ++creditsReqSeqRef.current;
+    setIsCreditsLoading(true);
+    setCreditsError(null);
+    try {
+      const data = await getBillingCredits(targetOrgId);
+      if (seq === creditsReqSeqRef.current && !isStaleOrgResponse(targetOrgId, activeOrgIdRef.current)) {
+        setCredits(data);
+      }
+    } catch (err: unknown) {
+      if (seq === creditsReqSeqRef.current && !isStaleOrgResponse(targetOrgId, activeOrgIdRef.current)) {
+        setCredits(null);
+        setCreditsError(getErrorMessage(err, 'Failed to load Aptlyst Credits balance'));
+      }
+    } finally {
+      if (seq === creditsReqSeqRef.current && !isStaleOrgResponse(targetOrgId, activeOrgIdRef.current)) {
+        setIsCreditsLoading(false);
+      }
+    }
+  }, []);
+
+  const loadSessions = useCallback(async (targetOrgId: string) => {
+    const seq = ++sessionsReqSeqRef.current;
+    setIsSessionsLoading(true);
+    setSessionsError(null);
+    try {
+      const data = await getBillingSessions(targetOrgId);
+      if (seq === sessionsReqSeqRef.current && !isStaleOrgResponse(targetOrgId, activeOrgIdRef.current)) {
+        setSessions(data);
+      }
+    } catch (err: unknown) {
+      if (seq === sessionsReqSeqRef.current && !isStaleOrgResponse(targetOrgId, activeOrgIdRef.current)) {
+        setSessions(null);
+        setSessionsError(getErrorMessage(err, 'Failed to load conversation session balances'));
+      }
+    } finally {
+      if (seq === sessionsReqSeqRef.current && !isStaleOrgResponse(targetOrgId, activeOrgIdRef.current)) {
+        setIsSessionsLoading(false);
+      }
+    }
+  }, []);
+
+  const loadTrial = useCallback(async (targetOrgId: string) => {
+    const seq = ++trialReqSeqRef.current;
+    setIsTrialLoading(true);
+    setTrialError(null);
+    try {
+      const data = await getBillingTrial(targetOrgId);
+      if (seq === trialReqSeqRef.current && !isStaleOrgResponse(targetOrgId, activeOrgIdRef.current)) {
+        setTrial(data);
+      }
+    } catch (err: unknown) {
+      if (seq === trialReqSeqRef.current && !isStaleOrgResponse(targetOrgId, activeOrgIdRef.current)) {
+        setTrial(null);
+        setTrialError(getErrorMessage(err, 'Failed to load trial status'));
+      }
+    } finally {
+      if (seq === trialReqSeqRef.current && !isStaleOrgResponse(targetOrgId, activeOrgIdRef.current)) {
+        setIsTrialLoading(false);
+      }
+    }
+  }, []);
+
+  // Load all four billing resources independently for the active organization
+  useEffect(() => {
+    if (!orgId) {
+      return;
+    }
+    void loadSubscription(orgId);
+    void loadCredits(orgId);
+    void loadSessions(orgId);
+    void loadTrial(orgId);
+  }, [orgId, loadSubscription, loadCredits, loadSessions, loadTrial]);
+
+  const handleRetry = useCallback(() => {
+    if (!orgId) return;
+    setActionError(null);
+    void loadSubscription(orgId);
+  }, [orgId, loadSubscription]);
+
+  const handleRetryCredits = useCallback(() => {
+    if (!orgId) return;
+    void loadCredits(orgId);
+  }, [orgId, loadCredits]);
+
+  const handleRetrySessions = useCallback(() => {
+    if (!orgId) return;
+    void loadSessions(orgId);
+  }, [orgId, loadSessions]);
+
+  const handleRetryTrial = useCallback(() => {
+    if (!orgId) return;
+    void loadTrial(orgId);
+  }, [orgId, loadTrial]);
 
   const role = currentOrg?.role;
   const canManageBilling = role === 'owner' || role === 'admin';
@@ -280,7 +380,7 @@ export default function BillingPage() {
         <div>
           <h1 className="text-3xl font-bold tracking-tight text-slate-100">Billing & Plans</h1>
           <p className="text-slate-400 mt-1">
-            Manage your subscription tier, billing details, and LLM token quotas
+            Review subscription entitlement, Aptlyst Credits for managed AI usage, and conversation session allowances
             {currentOrg?.name && (
               <>
                 {' '}for <span className="text-slate-200 font-medium">{currentOrg.name}</span>
@@ -396,6 +496,34 @@ export default function BillingPage() {
           <span>
             Stripe billing is currently disabled or in mock mode on this instance. Plan upgrades and billing portal sessions are unavailable.
           </span>
+        </div>
+      )}
+
+      {/* ─── Trial Status (F.6.2) ───────────────────────────────────────── */}
+      {!isOrgLoading && orgId && (
+        <TrialStatusSection
+          trial={trial}
+          isLoading={isTrialLoading}
+          error={trialError}
+          onRetry={handleRetryTrial}
+        />
+      )}
+
+      {/* ─── Aptlyst Credits & Conversation Sessions (F.6.2) ────────────── */}
+      {!isOrgLoading && orgId && (
+        <div className="space-y-6">
+          <CreditsBalanceSection
+            credits={credits}
+            isLoading={isCreditsLoading}
+            error={creditsError}
+            onRetry={handleRetryCredits}
+          />
+          <SessionsBalanceSection
+            sessions={sessions}
+            isLoading={isSessionsLoading}
+            error={sessionsError}
+            onRetry={handleRetrySessions}
+          />
         </div>
       )}
 
@@ -526,11 +654,11 @@ export default function BillingPage() {
               </div>
             </div>
 
-            {/* Token Usage Card */}
+            {/* Legacy Token Usage Card */}
             <div className="bg-slate-950 border border-slate-800 rounded-xl p-6 flex flex-col justify-between gap-6">
               <div className="space-y-4">
                 <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-medium text-slate-400">Monthly LLM Token Quota</h3>
+                  <h3 className="text-sm font-medium text-slate-400">Legacy Monthly Token Quota</h3>
                   {bp && (
                     <span className="text-xs text-slate-400 flex items-center gap-1">
                       <Calendar className="h-3 w-3" />
@@ -596,7 +724,7 @@ export default function BillingPage() {
 
               {/* Status Note */}
               <div className="pt-3 border-t border-slate-800 text-xs text-slate-400 flex items-center justify-between">
-                <span>Accounting Status:</span>
+                <span>Accounting Status (legacy, separate from Aptlyst Credits):</span>
                 <span className="text-slate-300 font-medium">
                   {bp?.is_blocked ? (
                     <span className="text-rose-400 font-semibold">Blocked</span>

@@ -1,5 +1,8 @@
 import type {
+  BillingCreditsOut,
+  BillingSessionsOut,
   BillingSubscriptionOut,
+  BillingTrialOut,
   Chatbot,
   ChatbotCreateInput,
   ChatbotUpdateInput,
@@ -252,6 +255,71 @@ export async function createBillingPortalSession(
     `/api/v1/organizations/${orgId}/billing/portal`,
     {
       method: 'POST',
+      token,
+    },
+  );
+}
+
+// ─── Stage F.6.2 — Read-Only Balance, Sessions & Trial API Methods ──────────
+
+export interface BillingCreditsQueryOptions {
+  token?: string;
+  includeEntries?: boolean;
+  poolType?: 'included' | 'purchased';
+  limit?: number;
+  offset?: number;
+}
+
+export async function getBillingCredits(
+  orgId: string,
+  options: BillingCreditsQueryOptions = {},
+): Promise<BillingCreditsOut> {
+  const params = new URLSearchParams();
+  if (options.includeEntries) {
+    params.set('include_entries', 'true');
+  }
+  if (options.poolType) {
+    params.set('pool_type', options.poolType);
+  }
+  if (options.limit !== undefined) {
+    params.set('limit', String(options.limit));
+  }
+  if (options.offset !== undefined) {
+    params.set('offset', String(options.offset));
+  }
+  const qs = params.toString();
+  const safeOrgId = encodeURIComponent(orgId);
+  const path = `/api/v1/organizations/${safeOrgId}/billing/credits${qs ? `?${qs}` : ''}`;
+
+  return apiFetch<BillingCreditsOut>(path, {
+    method: 'GET',
+    token: options.token,
+  });
+}
+
+export async function getBillingSessions(
+  orgId: string,
+  token?: string,
+): Promise<BillingSessionsOut> {
+  const safeOrgId = encodeURIComponent(orgId);
+  return apiFetch<BillingSessionsOut>(
+    `/api/v1/organizations/${safeOrgId}/billing/sessions`,
+    {
+      method: 'GET',
+      token,
+    },
+  );
+}
+
+export async function getBillingTrial(
+  orgId: string,
+  token?: string,
+): Promise<BillingTrialOut> {
+  const safeOrgId = encodeURIComponent(orgId);
+  return apiFetch<BillingTrialOut>(
+    `/api/v1/organizations/${safeOrgId}/billing/trial`,
+    {
+      method: 'GET',
       token,
     },
   );
