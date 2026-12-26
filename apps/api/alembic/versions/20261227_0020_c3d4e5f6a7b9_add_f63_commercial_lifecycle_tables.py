@@ -269,9 +269,17 @@ def upgrade() -> None:
         op.execute(f"ALTER TABLE public.{tbl} ENABLE ROW LEVEL SECURITY;")
         op.execute(f"REVOKE ALL ON TABLE public.{tbl} FROM PUBLIC;")
 
-    # Least-privilege ownership grants for aptlyst_migrator (used by SECURITY DEFINER RPC)
+    # Least-privilege ownership grants & RLS policies for aptlyst_migrator (used by SECURITY DEFINER RPC)
     op.execute(
         "GRANT SELECT, INSERT ON TABLE public.credit_ledger_reversals TO aptlyst_migrator;"
+    )
+    op.execute(
+        "CREATE POLICY p_credit_reversals_migrator_select "
+        "ON public.credit_ledger_reversals FOR SELECT TO aptlyst_migrator USING (true);"
+    )
+    op.execute(
+        "CREATE POLICY p_credit_reversals_migrator_insert "
+        "ON public.credit_ledger_reversals FOR INSERT TO aptlyst_migrator WITH CHECK (true);"
     )
 
     # 6. Atomic partial/cumulative reversal RPC with balance adjustment + shortfall tracking
