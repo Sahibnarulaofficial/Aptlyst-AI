@@ -69,7 +69,6 @@ export default function BillingPage() {
   const { currentOrg, isLoading: isOrgLoading } = useOrganization();
   const orgId = currentOrg?.id;
   const activeOrgIdRef = useRef<string | undefined>(orgId);
-  activeOrgIdRef.current = orgId;
 
   const [subscription, setSubscription] = useState<BillingSubscriptionOut | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(Boolean(orgId));
@@ -199,16 +198,98 @@ export default function BillingPage() {
     }
   }, []);
 
-  // Load all four billing resources independently for the active organization
+  // Keep activeOrgIdRef synchronized outside render and load all four billing resources independently
   useEffect(() => {
+    activeOrgIdRef.current = orgId;
     if (!orgId) {
       return;
     }
-    void loadSubscription(orgId);
-    void loadCredits(orgId);
-    void loadSessions(orgId);
-    void loadTrial(orgId);
-  }, [orgId, loadSubscription, loadCredits, loadSessions, loadTrial]);
+
+    let cancelled = false;
+    const subSeq = ++subReqSeqRef.current;
+    const creditsSeq = ++creditsReqSeqRef.current;
+    const sessionsSeq = ++sessionsReqSeqRef.current;
+    const trialSeq = ++trialReqSeqRef.current;
+
+    const isCurrent = (seq: number, currentSeq: number) =>
+      !cancelled && seq === currentSeq && !isStaleOrgResponse(orgId, activeOrgIdRef.current);
+
+    void (async () => {
+      try {
+        const data = await getBillingSubscription(orgId);
+        if (isCurrent(subSeq, subReqSeqRef.current)) {
+          setSubscription(data);
+        }
+      } catch (err: unknown) {
+        if (isCurrent(subSeq, subReqSeqRef.current)) {
+          setSubscription(null);
+          setFetchError(getErrorMessage(err, 'Failed to load billing information'));
+        }
+      } finally {
+        if (isCurrent(subSeq, subReqSeqRef.current)) {
+          setIsLoading(false);
+        }
+      }
+    })();
+
+    void (async () => {
+      try {
+        const data = await getBillingCredits(orgId);
+        if (isCurrent(creditsSeq, creditsReqSeqRef.current)) {
+          setCredits(data);
+        }
+      } catch (err: unknown) {
+        if (isCurrent(creditsSeq, creditsReqSeqRef.current)) {
+          setCredits(null);
+          setCreditsError(getErrorMessage(err, 'Failed to load Aptlyst Credits balance'));
+        }
+      } finally {
+        if (isCurrent(creditsSeq, creditsReqSeqRef.current)) {
+          setIsCreditsLoading(false);
+        }
+      }
+    })();
+
+    void (async () => {
+      try {
+        const data = await getBillingSessions(orgId);
+        if (isCurrent(sessionsSeq, sessionsReqSeqRef.current)) {
+          setSessions(data);
+        }
+      } catch (err: unknown) {
+        if (isCurrent(sessionsSeq, sessionsReqSeqRef.current)) {
+          setSessions(null);
+          setSessionsError(getErrorMessage(err, 'Failed to load conversation session balances'));
+        }
+      } finally {
+        if (isCurrent(sessionsSeq, sessionsReqSeqRef.current)) {
+          setIsSessionsLoading(false);
+        }
+      }
+    })();
+
+    void (async () => {
+      try {
+        const data = await getBillingTrial(orgId);
+        if (isCurrent(trialSeq, trialReqSeqRef.current)) {
+          setTrial(data);
+        }
+      } catch (err: unknown) {
+        if (isCurrent(trialSeq, trialReqSeqRef.current)) {
+          setTrial(null);
+          setTrialError(getErrorMessage(err, 'Failed to load trial status'));
+        }
+      } finally {
+        if (isCurrent(trialSeq, trialReqSeqRef.current)) {
+          setIsTrialLoading(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [orgId]);
 
   const handleRetry = useCallback(() => {
     if (!orgId) return;
