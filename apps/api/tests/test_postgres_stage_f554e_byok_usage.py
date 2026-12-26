@@ -245,5 +245,72 @@ async def test_pg16_byok_providers_missing_usage_failures_and_zero_credit_debit(
                         await s.execute(text(f"SET LOCAL ROLE {role}"))
                         await s.execute(text("SELECT id FROM public.byok_usage_records LIMIT 1"))
                 assert _sqlstate(exc_info.value) == "42501", f"Expected 42501 for role {role}"
+
+        # 11. Stage F.5.6: aptlyst_app CAN execute billing_ledger.record_byok_usage RPC;
+        #     PUBLIC, anon, authenticated, service_role, and aptlyst_billing are DENIED (42501).
+        rpc_sig = (
+            "billing_ledger.record_byok_usage("
+            "uuid, uuid, uuid, varchar, varchar, varchar, varchar, varchar, "
+            "boolean, bigint, bigint, bigint, bigint, bigint, bigint, varchar, boolean)"
+        )
+        async with factory() as s:
+            assert (
+                await s.execute(
+                    text("SELECT pg_catalog.has_function_privilege('public', :sig, 'EXECUTE')"),
+                    {"sig": rpc_sig},
+                )
+            ).scalar_one() is False
+
+            for role in ("anon", "authenticated", "service_role", "aptlyst_billing"):
+                with pytest.raises(DBAPIError) as exc_info:
+                    async with s.begin_nested():
+                        await s.execute(text(f"SET LOCAL ROLE {role}"))
+                        await s.execute(
+                            text(
+                                "SELECT * FROM billing_ledger.record_byok_usage("
+                                ":org, :bot, :conv, 'rpc-deny', 'openai', 'gpt-4o', "
+                                "'non_streaming', 'completed', false, NULL, NULL, NULL, NULL, NULL, NULL, NULL, false)"
+                            ),
+                            {"org": org_id, "bot": bot_id, "conv": conv_id},
+                        )
+                assert _sqlstate(exc_info.value) == "42501", f"Expected 42501 EXECUTE denial for role {role}"
+
+            # aptlyst_app executes RPC directly; usage_reported=false forces NULL tokens even if ints passed
+            await s.execute(text("SET LOCAL ROLE aptlyst_app"))
+            rpc_row = (
+                await s.execute(
+                    text(
+                        "SELECT billing_mode, provider_cost_status, usage_reported, "
+                        "input_tokens, output_tokens, reconciliation_required "
+                        "FROM billing_ledger.record_byok_usage("
+                        ":org, :bot, :conv, 'rpc-app-1', 'anthropic', 'claude-3-5-sonnet', "
+                        "'streaming', 'partial_stream', false, 123, 456, 0, 0, 0, 0, 'CancelledError', false)"
+                    ),
+                    {"org": org_id, "bot": bot_id, "conv": conv_id},
+                )
+            ).one()
+            await s.execute(text("RESET ROLE"))
+            assert (
+                rpc_row.billing_mode,
+                rpc_row.provider_cost_status,
+                rpc_row.usage_reported,
+                rpc_row.input_tokens,
+                rpc_row.output_tokens,
+                rpc_row.reconciliation_required,
+            ) == ("byok", "customer_billed_unknown", False, None, None, True)
+
+            # aptlyst_app cross-tenant attempt via RPC fails closed
+            with pytest.raises(DBAPIError, match="byok_conversation_not_found_for_tenant"):
+                async with s.begin_nested():
+                    await s.execute(text("SET LOCAL ROLE aptlyst_app"))
+                    await s.execute(
+                        text(
+                            "SELECT id FROM billing_ledger.record_byok_usage("
+                            ":org, :bot, :conv, 'rpc-xorg', 'openai', 'gpt-4o', "
+                            "'non_streaming', 'completed', false, NULL, NULL, NULL, NULL, NULL, NULL, NULL, false)"
+                        ),
+                        {"org": org_id, "bot": bot_id, "conv": other_conv},
+                    )
+            await s.commit()
     finally:
         await engine.dispose()

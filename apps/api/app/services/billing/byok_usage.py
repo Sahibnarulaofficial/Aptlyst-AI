@@ -21,8 +21,8 @@ from __future__ import annotations
 import logging
 import uuid
 
-from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = logging.getLogger(__name__)
@@ -158,7 +158,7 @@ async def record_byok_usage(
             f"Unsupported outcome '{clean_outcome}'; expected one of {BYOK_USAGE_OUTCOMES}."
         )
 
-    # Validate strict tenant ownership before persisting
+    # Validate strict tenant ownership before invoking the SECURITY DEFINER RPC
     conv = (
         await db.execute(
             select(Conversation.id).where(
@@ -180,46 +180,65 @@ async def record_byok_usage(
         else (clean_outcome in _RECONCILIATION_OUTCOMES or (clean_outcome == "completed" and not usage_reported))
     )
 
-    stmt = (
-        pg_insert(ByokUsageRecord)
-        .values(
-            id=uuid.uuid4(),
-            organization_id=organization_id,
-            chatbot_id=chatbot_id,
-            conversation_id=conversation_id,
-            request_correlation_id=clean_req,
-            provider=clean_provider,
-            model_name=clean_model,
-            billing_mode=BYOK_BILLING_MODE,
-            provider_cost_status=BYOK_PROVIDER_COST_STATUS,
-            delivery_mode=clean_delivery,
-            outcome=clean_outcome,
-            usage_reported=usage_reported,
-            input_tokens=tokens["input_tokens"],
-            output_tokens=tokens["output_tokens"],
-            cached_input_tokens=tokens["cached_input_tokens"],
-            thinking_tokens=tokens["thinking_tokens"],
-            cache_creation_5m_tokens=tokens["cache_creation_5m_tokens"],
-            cache_creation_1h_tokens=tokens["cache_creation_1h_tokens"],
-            provider_error_class=_sanitize_error_class(provider_error_class),
-            reconciliation_required=effective_recon,
+    try:
+        res = await db.execute(
+            text(
+                "SELECT * FROM billing_ledger.record_byok_usage("
+                ":org, :bot, :conv, :req, :prov, :model, :delivery, :outcome, "
+                ":reported, :in_tok, :out_tok, :cached_tok, :think_tok, "
+                ":c5m_tok, :c1h_tok, :err_class, :recon)"
+            ),
+            {
+                "org": organization_id,
+                "bot": chatbot_id,
+                "conv": conversation_id,
+                "req": clean_req,
+                "prov": clean_provider,
+                "model": clean_model,
+                "delivery": clean_delivery,
+                "outcome": clean_outcome,
+                "reported": usage_reported,
+                "in_tok": tokens["input_tokens"],
+                "out_tok": tokens["output_tokens"],
+                "cached_tok": tokens["cached_input_tokens"],
+                "think_tok": tokens["thinking_tokens"],
+                "c5m_tok": tokens["cache_creation_5m_tokens"],
+                "c1h_tok": tokens["cache_creation_1h_tokens"],
+                "err_class": _sanitize_error_class(provider_error_class),
+                "recon": effective_recon,
+            },
         )
-        .on_conflict_do_nothing(
-            index_elements=["organization_id", "request_correlation_id"]
-        )
-    )
-    await db.execute(stmt)
-    await db.flush()
+    except DBAPIError as exc:
+        if "byok_conversation_not_found_for_tenant" in str(exc):
+            raise ByokUsageTenantError(
+                "Conversation does not belong to the specified organization and chatbot."
+            ) from exc
+        raise
 
-    row = (
-        await db.execute(
-            select(ByokUsageRecord).where(
-                ByokUsageRecord.organization_id == organization_id,
-                ByokUsageRecord.request_correlation_id == clean_req,
-            )
-        )
-    ).scalar_one()
-    return row
+    row = res.mappings().one()
+    return ByokUsageRecord(
+        id=row["id"],
+        organization_id=row["organization_id"],
+        chatbot_id=row["chatbot_id"],
+        conversation_id=row["conversation_id"],
+        request_correlation_id=row["request_correlation_id"],
+        provider=row["provider"],
+        model_name=row["model_name"],
+        billing_mode=row["billing_mode"],
+        provider_cost_status=row["provider_cost_status"],
+        delivery_mode=row["delivery_mode"],
+        outcome=row["outcome"],
+        usage_reported=row["usage_reported"],
+        input_tokens=row["input_tokens"],
+        output_tokens=row["output_tokens"],
+        cached_input_tokens=row["cached_input_tokens"],
+        thinking_tokens=row["thinking_tokens"],
+        cache_creation_5m_tokens=row["cache_creation_5m_tokens"],
+        cache_creation_1h_tokens=row["cache_creation_1h_tokens"],
+        provider_error_class=row["provider_error_class"],
+        reconciliation_required=row["reconciliation_required"],
+        created_at=row["created_at"],
+    )
 
 
 async def safe_record_byok_usage(
