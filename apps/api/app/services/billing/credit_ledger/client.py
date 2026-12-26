@@ -55,6 +55,7 @@ from app.services.billing.credit_ledger.contract import (
     MIN_PAGE_OFFSET,
     RETRYABLE_SQLSTATES,
     CreditLedgerEntryRecord,
+    CreditLedgerReversalRecord,
     CreditLifecycleEventRecord,
     VerifiedTenantContext,
 )
@@ -604,6 +605,82 @@ class CreditLedgerRPCClient:
             scope="billing",
             factory=self._billing_session_factory,
             op_name="reverse_ledger_entry",
+            request_id=tenant.request_id,
+            fn=_run,
+        )
+
+    async def apply_credit_reversal(
+        self,
+        *,
+        tenant: VerifiedTenantContext,
+        credit_account_id: uuid.UUID,
+        billing_period_id: uuid.UUID,
+        pool_type: str,
+        original_entry_id: uuid.UUID,
+        requested_amount_credits: int,
+        idempotency_key: str,
+        reason: str,
+        actor_user_id: uuid.UUID,
+        approval_id: uuid.UUID | None = None,
+        ttl_seconds: int | None = None,
+    ) -> CreditLedgerReversalRecord:
+        """Apply a full or partial balance-updating credit reversal (Stage F.6.3)."""
+        if (
+            isinstance(requested_amount_credits, bool)
+            or not isinstance(requested_amount_credits, int)
+            or requested_amount_credits <= 0
+        ):
+            raise CreditLedgerValidationError(
+                "requested_amount_credits must be a strictly positive integer.",
+                request_id=tenant.request_id,
+            )
+
+        async def _run(session: AsyncSession) -> CreditLedgerReversalRecord:
+            token = self._signer.sign_admin_token(
+                tenant=tenant,
+                operation="reversal",
+                credit_account_id=credit_account_id,
+                billing_period_id=billing_period_id,
+                pool_type=pool_type,
+                amount_credits=requested_amount_credits,
+                reverses_entry_id=original_entry_id,
+                idempotency_key=idempotency_key,
+                reason=reason,
+                actor_user_id=actor_user_id,
+                ttl_seconds=ttl_seconds,
+            )
+            res = await session.execute(
+                text(
+                    "SELECT * FROM billing_ledger.apply_credit_reversal("
+                    ":p_organization_id, :p_credit_account_id, :p_billing_period_id, "
+                    ":p_pool_type, :p_original_entry_id, :p_requested_amount, "
+                    ":p_idempotency_key, :p_reason, :p_actor_user_id, "
+                    ":p_approval_id, :p_auth_token)"
+                ),
+                {
+                    "p_organization_id": tenant.organization_id,
+                    "p_credit_account_id": credit_account_id,
+                    "p_billing_period_id": billing_period_id,
+                    "p_pool_type": pool_type,
+                    "p_original_entry_id": original_entry_id,
+                    "p_requested_amount": requested_amount_credits,
+                    "p_idempotency_key": idempotency_key,
+                    "p_reason": reason,
+                    "p_actor_user_id": actor_user_id,
+                    "p_approval_id": approval_id,
+                    "p_auth_token": token,
+                },
+            )
+            return _validate_row(
+                res.mappings().one_or_none(),
+                CreditLedgerReversalRecord,
+                request_id=tenant.request_id,
+            )
+
+        return await self._execute_with_retry(
+            scope="billing",
+            factory=self._billing_session_factory,
+            op_name="apply_credit_reversal",
             request_id=tenant.request_id,
             fn=_run,
         )

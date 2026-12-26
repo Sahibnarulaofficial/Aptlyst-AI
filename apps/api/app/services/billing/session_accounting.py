@@ -161,6 +161,10 @@ async def _verify_active_subscription_and_period(
         )
 
     sub = eligible[0]
+    if getattr(sub, "dispute_frozen", False) is True:
+        raise SessionSubscriptionIneligibleError(
+            "New visitor conversations are paused while a payment dispute is unresolved."
+        )
     if sub.status == SubscriptionStatus.active:
         if sub.current_period_end is None or current_time >= _ensure_utc(sub.current_period_end):
             raise SessionSubscriptionIneligibleError(
@@ -415,3 +419,144 @@ async def expire_stale_session(
     active.status = "expired"
     await db.flush()
     return active
+
+
+@dataclass(frozen=True)
+class SessionReleaseResult:
+    """Outcome of a failed-generation session release evaluation (Stage F.6.3)."""
+
+    action: Literal["released", "replayed", "kept_consumed"]
+    session: ConversationSession
+    session_released: bool
+    reason: str
+
+
+async def release_session_on_pre_dispatch_failure(
+    db: AsyncSession,
+    *,
+    session_id: uuid.UUID,
+    expected_tenant_org_id: uuid.UUID,
+    release_idempotency_key: str,
+    processing_started: bool,
+    definite_pre_dispatch_rejection: bool,
+    partial_output_delivered: bool = False,
+    provider_mode: str = "managed_gemini",
+    reason: str = "definite_pre_dispatch_rejection",
+    now: datetime | None = None,
+) -> SessionReleaseResult:
+    """Release a consumed session ONLY when provider processing definitively never started.
+
+    Approved Stage F.6.3 policy:
+    - Definite pre-processing / pre-dispatch rejection -> release session & restore allowance.
+    - Processing started, partial output delivered, or uncertain outcome -> keep consumed.
+    - Applies identically across managed Gemini, BYOK, and Groq.
+    - Strictly independent of Aptlyst Credit accounting.
+    """
+    if not isinstance(session_id, uuid.UUID):
+        raise SessionTenantError("Valid session_id is required.")
+    if not isinstance(expected_tenant_org_id, uuid.UUID):
+        raise SessionTenantError("Valid expected_tenant_org_id is required.")
+    clean_idem = _normalize_idempotency_key(release_idempotency_key)
+    current_time = _ensure_utc(now or datetime.now(timezone.utc))
+
+    # Idempotency check across org
+    existing = (
+        await db.execute(
+            select(ConversationSession).where(
+                ConversationSession.organization_id == expected_tenant_org_id,
+                ConversationSession.release_idempotency_key == clean_idem,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        if existing.id != session_id:
+            raise SessionIdempotencyConflictError(
+                "release_idempotency_key conflict across different sessions."
+            )
+        return SessionReleaseResult(
+            action="replayed",
+            session=existing,
+            session_released=False,
+            reason=existing.release_reason or "already_released",
+        )
+
+    conv_session = (
+        await db.execute(
+            select(ConversationSession)
+            .where(
+                ConversationSession.id == session_id,
+                ConversationSession.organization_id == expected_tenant_org_id,
+            )
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if conv_session is None or conv_session.organization_id != expected_tenant_org_id:
+        raise SessionTenantError("Conversation session not found for organization.")
+
+    if conv_session.status == "released":
+        return SessionReleaseResult(
+            action="replayed",
+            session=conv_session,
+            session_released=False,
+            reason=conv_session.release_reason or "already_released",
+        )
+
+    # Strictly keep consumed unless ALL pre-dispatch conditions are definitively proven.
+    if processing_started or partial_output_delivered or not definite_pre_dispatch_rejection:
+        keep_reason = (
+            "partial_output_delivered"
+            if partial_output_delivered
+            else "processing_started"
+            if processing_started
+            else "uncertain_outcome_kept_for_reconciliation"
+        )
+        return SessionReleaseResult(
+            action="kept_consumed",
+            session=conv_session,
+            session_released=False,
+            reason=f"{provider_mode}:{keep_reason}",
+        )
+
+    # Decrement the exact source counter atomically under row lock.
+    if conv_session.allowance_source == "included_monthly":
+        allowance = (
+            await db.execute(
+                select(SessionAllowance)
+                .where(
+                    SessionAllowance.id == conv_session.session_allowance_id,
+                    SessionAllowance.organization_id == expected_tenant_org_id,
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if allowance is not None and allowance.consumed_sessions > 0:
+            allowance.consumed_sessions -= 1
+    elif conv_session.allowance_source == "prepaid_pack":
+        pack = (
+            await db.execute(
+                select(PrepaidSessionPack)
+                .where(
+                    PrepaidSessionPack.id == conv_session.prepaid_pack_id,
+                    PrepaidSessionPack.organization_id == expected_tenant_org_id,
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if pack is not None and pack.consumed_sessions > 0:
+            pack.consumed_sessions -= 1
+            if pack.status == "exhausted" and pack.consumed_sessions < pack.granted_sessions:
+                pack.status = "active"
+
+    clean_reason = (reason or "definite_pre_dispatch_rejection").strip()[:128]
+    conv_session.status = "released"
+    conv_session.released_at = current_time
+    conv_session.release_reason = f"{provider_mode}:{clean_reason}"[:128]
+    conv_session.release_idempotency_key = clean_idem
+    await db.flush()
+
+    return SessionReleaseResult(
+        action="released",
+        session=conv_session,
+        session_released=True,
+        reason=conv_session.release_reason,
+    )

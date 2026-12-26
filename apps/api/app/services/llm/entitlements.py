@@ -317,6 +317,13 @@ async def resolve_organization_llm_entitlement(
                     "Organization billing period has expired.",
                     is_paid=True,
                 )
+            if getattr(sub, "dispute_frozen", False) is True:
+                return _blocked(
+                    organization_id,
+                    EntitlementBlockReason.RECONCILIATION_REQUIRED,
+                    "Paid AI access is temporarily restricted while a payment dispute is under review.",
+                    is_paid=True,
+                )
             if sub.status == SubscriptionStatus.active and (
                 sub.current_period_end is None
                 or current_time >= _ensure_utc(sub.current_period_end)

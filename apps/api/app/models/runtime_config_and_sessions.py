@@ -326,6 +326,13 @@ class ConversationSession(Base):
         DateTime(timezone=True), nullable=False
     )
     idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    released_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    release_reason: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    release_idempotency_key: Mapped[str | None] = mapped_column(
+        String(128), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -372,7 +379,7 @@ class ConversationSession(Base):
             name="uq_conv_sessions_org_idempotency",
         ),
         CheckConstraint(
-            "status IN ('active', 'expired')",
+            "status IN ('active', 'expired', 'released')",
             name="ck_conv_sessions_status",
         ),
         CheckConstraint(

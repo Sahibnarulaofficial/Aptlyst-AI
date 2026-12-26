@@ -282,6 +282,8 @@ async def get_organization_session_balance(
     ).scalars().all()
     usable = False
     for s in subs:
+        if getattr(s, "dispute_frozen", False) is True:
+            continue
         if s.status == SubscriptionStatus.active and s.current_period_end is not None:
             if current_time < _ensure_utc(s.current_period_end):
                 usable = True

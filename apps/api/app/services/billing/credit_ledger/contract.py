@@ -299,3 +299,26 @@ class CreditLifecycleEventRecord(BaseModel):
     auth_key_id: str = Field(min_length=1, max_length=32)
     actor_role: str = Field(min_length=1, max_length=64)
     created_at: datetime
+
+
+class CreditLedgerReversalRecord(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    id: uuid.UUID
+    organization_id: uuid.UUID
+    credit_account_id: uuid.UUID
+    billing_period_id: uuid.UUID
+    pool_type: str = Field(min_length=1, max_length=32)
+    original_entry_id: uuid.UUID
+    requested_amount_credits: int = Field(gt=0)
+    applied_amount_credits: int = Field(ge=0)
+    shortfall_amount_credits: int = Field(ge=0)
+    account_status_at_reversal: Literal["active", "closing", "closed"]
+    reconciliation_required: bool = False
+    idempotency_key: str = Field(min_length=1, max_length=128)
+    reason: str = Field(min_length=1)
+    actor_user_id: uuid.UUID
+    approval_id: uuid.UUID | None = None
+    auth_key_id: str = Field(min_length=1, max_length=32)
+    actor_role: str = Field(min_length=1, max_length=64)
+    created_at: datetime

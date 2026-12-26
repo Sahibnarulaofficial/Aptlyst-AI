@@ -152,6 +152,24 @@ class Subscription(Base):
         DateTime(timezone=True),
         nullable=True,
     )
+    pending_plan_tier: Mapped[str | None] = mapped_column(
+        String(32),
+        nullable=True,
+    )
+    pending_plan_effective_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    dispute_frozen: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default="false",
+    )
+    dispute_status: Mapped[str | None] = mapped_column(
+        String(32),
+        nullable=True,
+    )
     last_stripe_event_created_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
