@@ -1,10 +1,12 @@
 """Public chatbots API router for unauthenticated widget and embed runtimes."""
 
+import contextlib
 import logging
 import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -33,10 +35,24 @@ from app.schemas.conversation import (
     VisitorMessageResponse,
 )
 from app.security.rate_limiter import check_rate_limit, get_client_ip
+from app.services.billing.session_accounting import (
+    SessionAccountingError,
+    SessionAllowanceExhaustedError,
+    SessionConcurrencyConflictError,
+    SessionIdempotencyConflictError,
+    SessionSubscriptionIneligibleError,
+    SessionTenantError,
+    record_visitor_message_session,
+)
 from app.services.llm import (
     OrchestrationResult,
     OrchestratorErrorCode,
     orchestrate_assistant_reply,
+)
+from app.services.llm.streaming_orchestrator import (
+    SSE_HEADERS,
+    format_sse_event,
+    stream_assistant_reply,
 )
 
 logger = logging.getLogger(__name__)
@@ -90,6 +106,9 @@ def _map_orchestrator_error_to_public_message(result: OrchestrationResult) -> st
         OrchestratorErrorCode.BYOK_NOT_CONFIGURED,
         OrchestratorErrorCode.TRIAL_EXPIRED,
         OrchestratorErrorCode.TRIAL_CREDITS_EXHAUSTED,
+        OrchestratorErrorCode.MANAGED_GEMINI_NOT_CONFIGURED,
+        OrchestratorErrorCode.MANAGED_CREDITS_EXHAUSTED,
+        OrchestratorErrorCode.SESSION_LIMIT_REACHED,
     ):
         return "The AI assistant is currently unavailable due to organization service limits. Your message was saved."
 
@@ -135,7 +154,12 @@ async def _execute_orchestrated_generation(
         )
 
     is_prod_env = (getattr(settings, "environment", "") or "").strip().lower() == "production"
-    is_live_mode = is_prod_env or settings.llm_provider.strip().lower() not in ("mock", "disabled")
+    managed_runtime_on = getattr(settings, "managed_gemini_runtime_enabled", False) is True
+    is_live_mode = (
+        is_prod_env
+        or managed_runtime_on
+        or settings.llm_provider.strip().lower() not in ("mock", "disabled")
+    )
     try:
         orch_result = await orchestrate_assistant_reply(
             db=db,
@@ -372,11 +396,12 @@ async def create_visitor_message(
             detail="Chatbot not found",
         )
 
-    # Verify conversation existence and matching bot
+    # Verify conversation existence, matching bot, and matching organization (defense-in-depth)
     conv_result = await db.execute(
         select(Conversation).where(
             Conversation.id == conversation_id,
             Conversation.chatbot_id == bot_id,
+            Conversation.organization_id == bot.organization_id,
         )
     )
     conv = conv_result.scalar_one_or_none()
@@ -476,12 +501,241 @@ async def create_visitor_message(
                 )
         raise
 
+    # Optional session-accounting gate (Stage F.4.5.1, disabled by default until quotas are approved).
+    # Widget opening (`create_visitor_conversation`) NEVER invokes session accounting.
+    if getattr(settings, "session_accounting_enabled", False) is True:
+        session_idem_key = f"session:{msg.id}"
+        try:
+            await record_visitor_message_session(
+                db=db,
+                conversation_id=conversation_id,
+                chatbot_id=bot.id,
+                expected_tenant_org_id=bot.organization_id,
+                idempotency_key=session_idem_key,
+            )
+            await db.commit()
+        except SessionTenantError:
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Conversation not found",
+            )
+        except SessionIdempotencyConflictError:
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Session request conflict",
+            )
+        except (
+            SessionAllowanceExhaustedError,
+            SessionSubscriptionIneligibleError,
+            SessionConcurrencyConflictError,
+            SessionAccountingError,
+        ):
+            await db.rollback()
+            return VisitorMessageResponse(
+                message=MessageOut.model_validate(msg),
+                assistant_reply=None,
+                assistant_message=None,
+                generation_status=GenerationStatus.failed,
+                generation_error="The AI assistant is currently unavailable due to organization service limits. Your message was saved.",
+            )
+
     # AI Generation Lifecycle (durable, billing-aware orchestrator)
     return await _execute_orchestrated_generation(
         db=db,
         chatbot=bot,
         conversation_id=conversation_id,
         visitor_message=msg,
+    )
+
+
+@router.post("/{bot_id}/conversations/{conversation_id}/messages/stream")
+async def stream_visitor_message(
+    bot_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    body: VisitorMessageCreate,
+    request: Request,
+    db: DbSession,
+    session: Annotated[VisitorSession, Depends(get_verified_visitor_session)],
+) -> StreamingResponse:
+    """Submit a visitor message and stream the AI reply over Server-Sent Events (SSE).
+
+    Reuses the exact same authentication, rate limiting, payload limits,
+    tenant-isolation predicates, message idempotency, and opt-in session
+    accounting semantics as ``create_visitor_message``.
+    """
+    await _check_visitor_payload_size(request)
+
+    await check_rate_limit(
+        key=f"msg_create_session:{conversation_id}",
+        limit=settings.rate_limit_message_create_per_visitor_minute,
+        window_seconds=60,
+        limit_name="message_create_session",
+        request=request,
+    )
+    client_ip = get_client_ip(request)
+    await check_rate_limit(
+        key=f"msg_create_ip:{client_ip}",
+        limit=settings.rate_limit_message_create_per_ip_minute,
+        window_seconds=60,
+        limit_name="message_create_ip",
+        request=request,
+    )
+
+    bot = (
+        await db.execute(
+            select(Chatbot).where(
+                Chatbot.id == bot_id,
+                Chatbot.status == ChatbotStatus.active,
+            )
+        )
+    ).scalar_one_or_none()
+    if not bot:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Chatbot not found",
+        )
+
+    conv = (
+        await db.execute(
+            select(Conversation).where(
+                Conversation.id == conversation_id,
+                Conversation.chatbot_id == bot_id,
+                Conversation.organization_id == bot.organization_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if not conv:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found",
+        )
+
+    if conv.status != ConversationStatus.active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Conversation is no longer active",
+        )
+
+    # Idempotency check before persisting a new visitor message
+    visitor_msg: Message | None = None
+    if body.client_message_id:
+        visitor_msg = (
+            await db.execute(
+                select(Message).where(
+                    Message.conversation_id == conversation_id,
+                    Message.client_message_id == body.client_message_id,
+                )
+            )
+        ).scalar_one_or_none()
+
+    if visitor_msg is None:
+        visitor_msg = Message(
+            conversation_id=conversation_id,
+            sender_type=MessageSenderType.visitor,
+            content=body.content,
+            client_message_id=body.client_message_id,
+        )
+        db.add(visitor_msg)
+        try:
+            await db.commit()
+            await db.refresh(visitor_msg)
+        except IntegrityError:
+            await db.rollback()
+            if body.client_message_id:
+                visitor_msg = (
+                    await db.execute(
+                        select(Message).where(
+                            Message.conversation_id == conversation_id,
+                            Message.client_message_id == body.client_message_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+            if visitor_msg is None:
+                raise
+        else:
+            # Session accounting runs only for newly persisted visitor messages when enabled
+            if getattr(settings, "session_accounting_enabled", False) is True:
+                try:
+                    await record_visitor_message_session(
+                        db=db,
+                        conversation_id=conversation_id,
+                        chatbot_id=bot.id,
+                        expected_tenant_org_id=bot.organization_id,
+                        idempotency_key=f"session:{visitor_msg.id}",
+                    )
+                    await db.commit()
+                except SessionTenantError:
+                    await db.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Conversation not found",
+                    )
+                except SessionIdempotencyConflictError:
+                    await db.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Session request conflict",
+                    )
+                except (
+                    SessionAllowanceExhaustedError,
+                    SessionSubscriptionIneligibleError,
+                    SessionConcurrencyConflictError,
+                    SessionAccountingError,
+                ):
+                    await db.rollback()
+                    async def _session_err_gen():
+                        yield format_sse_event(
+                            "error",
+                            {
+                                "generation_status": GenerationStatus.failed.value,
+                                "error": "The AI assistant is currently unavailable due to organization service limits. Your message was saved.",
+                            },
+                        )
+                    return StreamingResponse(
+                        _session_err_gen(),
+                        media_type="text/event-stream",
+                        headers=SSE_HEADERS,
+                    )
+
+    is_prod_env = (getattr(settings, "environment", "") or "").strip().lower() == "production"
+    managed_runtime_on = getattr(settings, "managed_gemini_runtime_enabled", False) is True
+    is_live_mode = (
+        is_prod_env
+        or managed_runtime_on
+        or settings.llm_provider.strip().lower() not in ("mock", "disabled")
+    )
+
+    async def _event_stream():
+        stream_iter = stream_assistant_reply(
+            db=db,
+            chatbot=bot,
+            conversation_id=conversation_id,
+            visitor_message=visitor_msg,
+            expected_tenant_org_id=bot.organization_id if is_live_mode else None,
+        )
+        try:
+            async with contextlib.aclosing(stream_iter) as stream:
+                async for item in stream:
+                    yield format_sse_event(item["event"], item["data"])
+        except Exception:
+            logger.exception(
+                "Unexpected error during SSE streaming for conversation %s",
+                conversation_id,
+            )
+            yield format_sse_event(
+                "error",
+                {
+                    "generation_status": GenerationStatus.failed.value,
+                    "error": "The AI assistant is temporarily unavailable. Your message was saved.",
+                },
+            )
+
+    return StreamingResponse(
+        _event_stream(),
+        media_type="text/event-stream",
+        headers=SSE_HEADERS,
     )
 
 
@@ -527,17 +781,19 @@ async def list_conversation_messages(
             Chatbot.status == ChatbotStatus.active,
         )
     )
-    if not bot_result.scalar_one_or_none():
+    bot = bot_result.scalar_one_or_none()
+    if not bot:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Chatbot not found",
         )
 
-    # Verify conversation exists
+    # Verify conversation exists and matches bot + organization
     conv_result = await db.execute(
         select(Conversation).where(
             Conversation.id == conversation_id,
             Conversation.chatbot_id == bot_id,
+            Conversation.organization_id == bot.organization_id,
         )
     )
     if not conv_result.scalar_one_or_none():
