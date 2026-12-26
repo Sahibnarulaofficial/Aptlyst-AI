@@ -102,7 +102,12 @@ async def test_pg16_event_registration_conflict_concurrent_claim_reclaim_and_dea
         # 3. Two concurrent workers claim -> only 1 wins due to FOR UPDATE SKIP LOCKED
         async def _claim(t: datetime):
             async with factory() as s:
-                return await claim_next_billing_event(s, lease_duration_seconds=60, now=t)
+                return await claim_next_billing_event(
+                    s,
+                    lease_duration_seconds=60,
+                    organization_id=org_id,
+                    now=t,
+                )
 
         c1, c2 = await asyncio.gather(_claim(now), _claim(now))
         winners = [c for c in (c1, c2) if c is not None]
@@ -113,7 +118,10 @@ async def test_pg16_event_registration_conflict_concurrent_claim_reclaim_and_dea
         # 4. Expired lease becomes reclaimable with fresh token; stale worker is fenced
         async with factory() as s:
             reclaim = await claim_next_billing_event(
-                s, lease_duration_seconds=60, now=now + timedelta(seconds=120)
+                s,
+                lease_duration_seconds=60,
+                organization_id=org_id,
+                now=now + timedelta(seconds=120),
             )
         assert reclaim is not None
         assert reclaim.event_id == first_claim.event_id

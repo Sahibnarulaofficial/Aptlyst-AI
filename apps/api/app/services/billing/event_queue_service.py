@@ -298,6 +298,7 @@ async def claim_next_billing_event(
     db: AsyncSession,
     *,
     lease_duration_seconds: int = DEFAULT_LEASE_DURATION_SECONDS,
+    organization_id: uuid.UUID | None = None,
     now: datetime | None = None,
 ) -> ClaimedBillingEvent | None:
     """Atomically claim one eligible event using `FOR UPDATE SKIP LOCKED`."""
@@ -330,15 +331,17 @@ async def claim_next_billing_event(
         ),
     )
 
-    row = (
-        await db.execute(
-            select(InternalBillingEventRecord)
-            .where(eligible)
-            .order_by(InternalBillingEventRecord.created_at.asc(), InternalBillingEventRecord.id.asc())
-            .limit(1)
-            .with_for_update(skip_locked=True)
-        )
-    ).scalar_one_or_none()
+    stmt = (
+        select(InternalBillingEventRecord)
+        .where(eligible)
+        .order_by(InternalBillingEventRecord.created_at.asc(), InternalBillingEventRecord.id.asc())
+        .limit(1)
+        .with_for_update(skip_locked=True)
+    )
+    if organization_id is not None:
+        stmt = stmt.where(InternalBillingEventRecord.organization_id == organization_id)
+
+    row = (await db.execute(stmt)).scalar_one_or_none()
     if row is None:
         return None
 
