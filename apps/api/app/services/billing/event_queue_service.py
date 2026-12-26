@@ -47,6 +47,10 @@ SUPPORTED_QUEUE_EVENT_TYPES: frozenset[InternalBillingEventType] = frozenset(
     {
         InternalBillingEventType.SUBSCRIPTION_ACTIVATED,
         InternalBillingEventType.SUBSCRIPTION_RENEWED,
+        InternalBillingEventType.SUBSCRIPTION_PAYMENT_FAILED,
+        InternalBillingEventType.SUBSCRIPTION_CANCELED,
+        InternalBillingEventType.SUBSCRIPTION_EXPIRED,
+        InternalBillingEventType.SUBSCRIPTION_REACTIVATED,
     }
 )
 

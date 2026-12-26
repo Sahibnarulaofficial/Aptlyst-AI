@@ -720,7 +720,7 @@ class Settings(BaseSettings):
     stripe_publishable_key: str = ""
     stripe_pro_price_id: str = ""
     stripe_billing_return_url: str = "http://localhost:3000/billing"
-    billing_grace_period_days: int = 7
+    billing_grace_period_days: int = 3
     default_free_monthly_token_quota: int = Field(
         default=0,
         description="Initial monthly token quota for Free organizations. Defaults to 0 (fail-closed) until approved.",

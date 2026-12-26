@@ -74,6 +74,7 @@ class BillingLifecycleValidationError(BillingLifecycleError):
 class InternalBillingEventType(str, enum.Enum):
     SUBSCRIPTION_ACTIVATED = "subscription_activated"
     SUBSCRIPTION_RENEWED = "subscription_renewed"
+    SUBSCRIPTION_PAYMENT_FAILED = "subscription_payment_failed"
     PAYMENT_SUCCEEDED = "payment_succeeded"
     PAYMENT_FAILED = "payment_failed"
     SUBSCRIPTION_CANCELED = "subscription_canceled"
@@ -82,11 +83,23 @@ class InternalBillingEventType(str, enum.Enum):
     TOP_UP_PURCHASED = "top_up_purchased"
 
 
-_SUPPORTED_MUTATING_EVENTS: frozenset[InternalBillingEventType] = frozenset(
+_SUBSCRIPTION_TRANSITION_EVENTS: frozenset[InternalBillingEventType] = frozenset(
     {
-        InternalBillingEventType.SUBSCRIPTION_ACTIVATED,
-        InternalBillingEventType.SUBSCRIPTION_RENEWED,
+        InternalBillingEventType.SUBSCRIPTION_PAYMENT_FAILED,
+        InternalBillingEventType.SUBSCRIPTION_CANCELED,
+        InternalBillingEventType.SUBSCRIPTION_EXPIRED,
+        InternalBillingEventType.SUBSCRIPTION_REACTIVATED,
     }
+)
+
+_SUPPORTED_MUTATING_EVENTS: frozenset[InternalBillingEventType] = (
+    frozenset(
+        {
+            InternalBillingEventType.SUBSCRIPTION_ACTIVATED,
+            InternalBillingEventType.SUBSCRIPTION_RENEWED,
+        }
+    )
+    | _SUBSCRIPTION_TRANSITION_EVENTS
 )
 
 
@@ -244,6 +257,41 @@ async def process_internal_billing_event(
             subscription_id=event.subscription_id,
             billing_period_id=event.billing_period_id,
             message=f"Event type '{event.event_type.value}' is excluded from Stage F.5.2.",
+        )
+
+    if event.event_type in _SUBSCRIPTION_TRANSITION_EVENTS:
+        from app.services.billing.subscription_transitions import (
+            SubscriptionTransitionTenantError,
+            apply_subscription_canceled,
+            apply_subscription_expired,
+            apply_subscription_payment_failed,
+            apply_subscription_reactivated,
+        )
+
+        handler_map = {
+            InternalBillingEventType.SUBSCRIPTION_PAYMENT_FAILED: apply_subscription_payment_failed,
+            InternalBillingEventType.SUBSCRIPTION_CANCELED: apply_subscription_canceled,
+            InternalBillingEventType.SUBSCRIPTION_EXPIRED: apply_subscription_expired,
+            InternalBillingEventType.SUBSCRIPTION_REACTIVATED: apply_subscription_reactivated,
+        }
+        try:
+            tr = await handler_map[event.event_type](
+                db,
+                subscription_id=event.subscription_id,
+                organization_id=tenant.organization_id,
+                environment=event.environment,
+                effective_at=event.effective_at,
+            )
+        except SubscriptionTransitionTenantError as exc:
+            raise BillingLifecycleTenantError(str(exc)) from exc
+        return BillingLifecycleResult(
+            event_id=event.event_id,
+            event_type=event.event_type,
+            status="applied",
+            organization_id=tenant.organization_id,
+            subscription_id=event.subscription_id,
+            billing_period_id=event.billing_period_id,
+            message=f"Subscription transition: {tr.action}",
         )
 
     # 1. Validate authoritative persisted Subscription provenance (short read, no lock held across RPCs)
