@@ -23,19 +23,24 @@ Guarantees & Architecture:
      immediately without re-invoking the provider or creating duplicate charges.
 """
 
+from __future__ import annotations
+
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import enum
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import uuid
 
+import httpx
+from pydantic import SecretStr
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.security.byok_encryption import KeyEncryptionKeyProvider
 from app.models.billing import (
     LLMUsageLog,
     OrganizationBillingPeriod,
@@ -53,6 +58,14 @@ from app.services.billing.accounting import (
     reserve_usage,
     settle_reservation,
 )
+if TYPE_CHECKING:
+    from app.services.billing.credit_conversion import CreditRateSchedule
+    from app.services.billing.credit_coordinator import (
+        BYOKNoDebitResult,
+        CreditCoordinator,
+    )
+    from app.services.billing.credit_ledger.contract import VerifiedTenantContext
+    from app.services.llm.managed_turn import ManagedTurnOutcome
 from app.services.billing.pricing import (
     DEV_MOCK_PRICING_VERSION,
     GROQ_PRICING_VERSION,
@@ -72,12 +85,14 @@ from app.services.llm.entitlements import (
     BYOKProviderConfig,
     EntitlementBlockReason,
     InferenceEntitlementMode,
+    ManagedGeminiConfig,
     OrganizationEntitlement,
     TrialCreditStatus,
     resolve_organization_llm_entitlement,
     resolve_provider_for_entitlement,
 )
 from app.services.llm.provider_factory import resolve_authorized_llm_provider
+from app.services.llm.runtime_resolver import resolve_chatbot_authorized_provider
 from app.services.llm.context import (
     PROVIDER_OVERHEAD_SAFETY_MARGIN_TOKENS,
     ContextBudgetExceededError,
@@ -208,6 +223,9 @@ class OrchestratorErrorCode(str, enum.Enum):
     BYOK_NOT_CONFIGURED = "BYOK_NOT_CONFIGURED"
     TRIAL_EXPIRED = "TRIAL_EXPIRED"
     TRIAL_CREDITS_EXHAUSTED = "TRIAL_CREDITS_EXHAUSTED"
+    MANAGED_GEMINI_NOT_CONFIGURED = "MANAGED_GEMINI_NOT_CONFIGURED"
+    MANAGED_CREDITS_EXHAUSTED = "MANAGED_CREDITS_EXHAUSTED"
+    SESSION_LIMIT_REACHED = "SESSION_LIMIT_REACHED"
 
 
 @dataclass(frozen=True)
@@ -224,6 +242,8 @@ class OrchestrationResult:
     error_code: OrchestratorErrorCode | None = None
     error_message: str | None = None
     is_idempotent_replay: bool = False
+    byok_accounting: BYOKNoDebitResult | None = None
+    managed_turn_outcome: ManagedTurnOutcome | None = None
 
 
 def _map_entitlement_block_to_error_code(
@@ -243,6 +263,10 @@ def _map_entitlement_block_to_error_code(
         return OrchestratorErrorCode.TRIAL_EXPIRED
     if reason == EntitlementBlockReason.TRIAL_CREDITS_EXHAUSTED:
         return OrchestratorErrorCode.TRIAL_CREDITS_EXHAUSTED
+    if reason == EntitlementBlockReason.MANAGED_GEMINI_NOT_CONFIGURED:
+        return OrchestratorErrorCode.MANAGED_GEMINI_NOT_CONFIGURED
+    if reason == EntitlementBlockReason.MANAGED_CREDITS_EXHAUSTED:
+        return OrchestratorErrorCode.MANAGED_CREDITS_EXHAUSTED
     return OrchestratorErrorCode.PROVIDER_ENTITLEMENT_BLOCKED
 
 
@@ -262,6 +286,13 @@ async def orchestrate_assistant_reply(
     byok_config: BYOKProviderConfig | None = None,
     requested_provider: str | None = None,
     byok_provider_factory: Any = None,
+    credit_coordinator: CreditCoordinator | None = None,
+    credit_rate_schedule: CreditRateSchedule | None = None,
+    reservation_micro_credits: int | None = None,
+    tenant_context: VerifiedTenantContext | None = None,
+    managed_gemini_api_key: SecretStr | None = None,
+    kek_provider: KeyEncryptionKeyProvider | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
 ) -> OrchestrationResult:
     """Coordinate reliable, durable, and fenced AI generation and settlement.
 
@@ -361,6 +392,10 @@ async def orchestrate_assistant_reply(
     # 3b. Organization-Scoped Provider Entitlement Gate (resolved BEFORE pricing!)
     resolved_entitled_provider: BaseLLMProvider | None = None
     entitlement: OrganizationEntitlement | None = None
+    byok_accounting_result: BYOKNoDebitResult | None = None
+    managed_gemini_runtime_on = getattr(settings, "managed_gemini_runtime_enabled", False) is True
+    credit_ledger_on = getattr(settings, "credit_ledger_enabled", False) is True
+
     explicit_entitlement_check = any(
         x is not None
         for x in (
@@ -373,63 +408,144 @@ async def orchestrate_assistant_reply(
     )
     enforce_entitlements = (
         is_prod_env
+        or managed_gemini_runtime_on
         or explicit_entitlement_check
         or (provider is None and settings.llm_provider.strip().lower() not in ("mock", "disabled"))
     )
     if enforce_entitlements:
-        entitlement = await resolve_organization_llm_entitlement(
-            db,
-            organization_id=chatbot.organization_id,
-            expected_tenant_org_id=expected_tenant_org_id,
-            billing_period=billing_period,
-            trial_credit_status=trial_credit_status,
-            byok_config=byok_config,
-            requested_provider=requested_provider,
-            now=current_time,
+        use_chatbot_config_resolver = (
+            managed_gemini_runtime_on
+            and provider is None
+            and byok_config is None
+            and requested_provider is None
+            and byok_provider_factory is None
         )
-        if not entitlement.is_allowed:
-            return OrchestrationResult(
-                status=GenerationStatus.failed,
-                error_code=_map_entitlement_block_to_error_code(entitlement.block_reason),
-                error_message=entitlement.message,
-            )
-        if provider is not None:
-            injected_name = _resolve_provider_name(provider)
-            if injected_name not in entitlement.permitted_providers:
+        if use_chatbot_config_resolver:
+            effective_tenant_org_id = expected_tenant_org_id
+            if not isinstance(effective_tenant_org_id, uuid.UUID):
                 return OrchestrationResult(
                     status=GenerationStatus.failed,
                     error_code=OrchestratorErrorCode.PROVIDER_ENTITLEMENT_BLOCKED,
-                    error_message=(
-                        f"Provider '{injected_name}' is not permitted for organization entitlement "
-                        f"mode '{entitlement.mode.value}'."
-                    ),
+                    error_message="Trusted tenant organization context is required for managed runtime resolution.",
                 )
-        elif is_prod_env or settings.llm_provider.strip().lower() != "mock":
-            try:
-                if (
-                    entitlement.mode == InferenceEntitlementMode.PAID_BYOK
-                    and byok_provider_factory is None
-                ):
-                    resolved_entitled_provider = await resolve_authorized_llm_provider(
-                        db,
-                        entitlement=entitlement,
-                        expected_organization_id=chatbot.organization_id,
-                    )
-                else:
-                    resolved_entitled_provider = resolve_provider_for_entitlement(
-                        entitlement,
-                        byok_provider_factory=byok_provider_factory,
-                    )
-            except LLMConfigurationError as cfg_exc:
-                err_code = (
-                    OrchestratorErrorCode.BYOK_NOT_CONFIGURED
-                    if entitlement.mode == InferenceEntitlementMode.PAID_BYOK
-                    else OrchestratorErrorCode.PRE_DISPATCH_FAILURE
-                )
+            if effective_tenant_org_id != chatbot.organization_id:
                 return OrchestrationResult(
                     status=GenerationStatus.failed,
-                    error_code=err_code,
+                    error_code=OrchestratorErrorCode.INVALID_OWNERSHIP,
+                    error_message="Tenant organization context does not match persisted chatbot ownership.",
+                )
+            try:
+                entitlement, resolved_entitled_provider = await resolve_chatbot_authorized_provider(
+                    db,
+                    chatbot_id=chatbot.id,
+                    expected_tenant_org_id=effective_tenant_org_id,
+                    billing_period=billing_period,
+                    trial_credit_status=trial_credit_status,
+                    managed_gemini_api_key=managed_gemini_api_key,
+                    kek_provider=kek_provider,
+                    transport=transport,
+                    now=current_time,
+                )
+            except LLMConfigurationError as cfg_exc:
+                return OrchestrationResult(
+                    status=GenerationStatus.failed,
+                    error_code=OrchestratorErrorCode.MANAGED_GEMINI_NOT_CONFIGURED,
                     error_message=str(cfg_exc),
+                )
+        else:
+            entitlement = await resolve_organization_llm_entitlement(
+                db,
+                organization_id=chatbot.organization_id,
+                expected_tenant_org_id=expected_tenant_org_id,
+                billing_period=billing_period,
+                trial_credit_status=trial_credit_status,
+                byok_config=byok_config,
+                requested_provider=requested_provider,
+                now=current_time,
+            )
+            if not entitlement.is_allowed:
+                return OrchestrationResult(
+                    status=GenerationStatus.failed,
+                    error_code=_map_entitlement_block_to_error_code(entitlement.block_reason),
+                    error_message=entitlement.message,
+                )
+            if provider is not None:
+                injected_name = _resolve_provider_name(provider)
+                if injected_name not in entitlement.permitted_providers:
+                    return OrchestrationResult(
+                        status=GenerationStatus.failed,
+                        error_code=OrchestratorErrorCode.PROVIDER_ENTITLEMENT_BLOCKED,
+                        error_message=(
+                            f"Provider '{injected_name}' is not permitted for organization entitlement "
+                            f"mode '{entitlement.mode.value}'."
+                        ),
+                    )
+            elif is_prod_env or settings.llm_provider.strip().lower() != "mock":
+                try:
+                    if (
+                        entitlement.mode == InferenceEntitlementMode.PAID_BYOK
+                        and byok_provider_factory is None
+                    ):
+                        resolved_entitled_provider = await resolve_authorized_llm_provider(
+                            db,
+                            entitlement=entitlement,
+                            expected_organization_id=chatbot.organization_id,
+                        )
+                    else:
+                        resolved_entitled_provider = resolve_provider_for_entitlement(
+                            entitlement,
+                            byok_provider_factory=byok_provider_factory,
+                        )
+                except LLMConfigurationError as cfg_exc:
+                    err_code = (
+                        OrchestratorErrorCode.BYOK_NOT_CONFIGURED
+                        if entitlement.mode == InferenceEntitlementMode.PAID_BYOK
+                        else OrchestratorErrorCode.PRE_DISPATCH_FAILURE
+                    )
+                    return OrchestrationResult(
+                        status=GenerationStatus.failed,
+                        error_code=err_code,
+                        error_message=str(cfg_exc),
+                    )
+
+        if entitlement.mode == InferenceEntitlementMode.PAID_BYOK:
+            from app.services.llm.managed_turn import execute_byok_accounting_bypass
+
+            byok_accounting_result = execute_byok_accounting_bypass(entitlement)
+        elif entitlement.mode == InferenceEntitlementMode.PAID_MANAGED_GEMINI:
+            if not credit_ledger_on:
+                return OrchestrationResult(
+                    status=GenerationStatus.failed,
+                    error_code=OrchestratorErrorCode.MANAGED_GEMINI_NOT_CONFIGURED,
+                    error_message="Credit ledger is disabled; managed Gemini inference cannot execute.",
+                )
+            if credit_coordinator is None:
+                return OrchestrationResult(
+                    status=GenerationStatus.failed,
+                    error_code=OrchestratorErrorCode.MANAGED_GEMINI_NOT_CONFIGURED,
+                    error_message="Credit coordinator is not configured for managed Gemini inference.",
+                )
+            if credit_rate_schedule is None or credit_rate_schedule.is_active is not True:
+                return OrchestrationResult(
+                    status=GenerationStatus.failed,
+                    error_code=OrchestratorErrorCode.MANAGED_GEMINI_NOT_CONFIGURED,
+                    error_message="An active approved CreditRateSchedule is required for managed Gemini inference.",
+                )
+            if (
+                isinstance(reservation_micro_credits, bool)
+                or not isinstance(reservation_micro_credits, int)
+                or reservation_micro_credits <= 0
+            ):
+                return OrchestrationResult(
+                    status=GenerationStatus.failed,
+                    error_code=OrchestratorErrorCode.MANAGED_GEMINI_NOT_CONFIGURED,
+                    error_message="A positive integer reservation_micro_credits is required for managed Gemini inference.",
+                )
+            if tenant_context is None or tenant_context.organization_id != chatbot.organization_id:
+                return OrchestrationResult(
+                    status=GenerationStatus.failed,
+                    error_code=OrchestratorErrorCode.INVALID_OWNERSHIP,
+                    error_message="Verified tenant context does not match persisted chatbot ownership.",
                 )
 
     # 4. Derive authoritative provider & model identity, then resolve matching pricing
@@ -452,9 +568,22 @@ async def orchestrate_assistant_reply(
     is_paid_byok_mode = (
         entitlement is not None and entitlement.mode == InferenceEntitlementMode.PAID_BYOK
     )
+    is_paid_managed_gemini_mode = (
+        entitlement is not None and entitlement.mode == InferenceEntitlementMode.PAID_MANAGED_GEMINI
+    )
 
     resolved_pricing: ModelPricing
-    if pricing is not None:
+    if is_paid_managed_gemini_mode and credit_rate_schedule is not None:
+        resolved_pricing = pricing or ModelPricing(
+            model_name=credit_rate_schedule.model_name,
+            pricing_version=credit_rate_schedule.pricing_version,
+            input_rate_micros_per_million=credit_rate_schedule.input_rate_micros_per_million,
+            cached_input_rate_micros_per_million=credit_rate_schedule.cached_input_rate_micros_per_million,
+            output_rate_micros_per_million=credit_rate_schedule.output_rate_micros_per_million,
+            max_input_tokens=16384,
+            max_output_tokens=max(1, int(settings.llm_max_output_tokens)),
+        )
+    elif pricing is not None:
         if is_paid_byok_mode:
             if pricing.is_mock or pricing.pricing_version == GROQ_PRICING_VERSION:
                 return OrchestrationResult(
@@ -685,43 +814,46 @@ async def orchestrate_assistant_reply(
 
     # -------------------------------------------------------------------------
     # PHASE 2: Quota & Turn Cost Reservation
+    # (PAID_MANAGED_GEMINI uses CreditCoordinator inside Phase 6 instead of legacy token reservation.)
     # -------------------------------------------------------------------------
 
-    stmt_res = select(UsageReservation).where(
-        UsageReservation.generation_task_id == task.id,
-        UsageReservation.status == ReservationStatus.active,
-    )
-    active_reservation = (await db.execute(stmt_res)).scalar_one_or_none()
-
-    if active_reservation is None:
-        reserve_result = await reserve_usage(
-            db,
-            organization_id=chatbot.organization_id,
-            task_id=task.id,
-            billing_period_id=task.billing_period_id,
-            pricing=resolved_pricing,
-            now=current_time,
+    active_reservation: UsageReservation | None = None
+    if not is_paid_managed_gemini_mode:
+        stmt_res = select(UsageReservation).where(
+            UsageReservation.generation_task_id == task.id,
+            UsageReservation.status == ReservationStatus.active,
         )
-        if not reserve_result.success:
-            task.status = GenerationTaskStatus.failed
-            task.last_error = f"Reservation failed: {reserve_result.message}"
-            await db.commit()
-            err_code = OrchestratorErrorCode.QUOTA_EXHAUSTED
-            if reserve_result.error_code == AccountingErrorCode.SPENDING_CAP_EXHAUSTED:
-                err_code = OrchestratorErrorCode.SPENDING_CAP_EXHAUSTED
-            elif reserve_result.error_code == AccountingErrorCode.SUBSCRIPTION_INACTIVE:
-                err_code = OrchestratorErrorCode.SUBSCRIPTION_INACTIVE
-            elif reserve_result.error_code == AccountingErrorCode.GRACE_PERIOD_EXPIRED:
-                err_code = OrchestratorErrorCode.GRACE_PERIOD_EXPIRED
-            elif reserve_result.error_code == AccountingErrorCode.SUBSCRIPTION_NOT_FOUND:
-                err_code = OrchestratorErrorCode.SUBSCRIPTION_NOT_FOUND
-            return OrchestrationResult(
-                status=GenerationStatus.failed,
-                task=task,
-                error_code=err_code,
-                error_message=reserve_result.message,
+        active_reservation = (await db.execute(stmt_res)).scalar_one_or_none()
+
+        if active_reservation is None:
+            reserve_result = await reserve_usage(
+                db,
+                organization_id=chatbot.organization_id,
+                task_id=task.id,
+                billing_period_id=task.billing_period_id,
+                pricing=resolved_pricing,
+                now=current_time,
             )
-        active_reservation = reserve_result.reservation
+            if not reserve_result.success:
+                task.status = GenerationTaskStatus.failed
+                task.last_error = f"Reservation failed: {reserve_result.message}"
+                await db.commit()
+                err_code = OrchestratorErrorCode.QUOTA_EXHAUSTED
+                if reserve_result.error_code == AccountingErrorCode.SPENDING_CAP_EXHAUSTED:
+                    err_code = OrchestratorErrorCode.SPENDING_CAP_EXHAUSTED
+                elif reserve_result.error_code == AccountingErrorCode.SUBSCRIPTION_INACTIVE:
+                    err_code = OrchestratorErrorCode.SUBSCRIPTION_INACTIVE
+                elif reserve_result.error_code == AccountingErrorCode.GRACE_PERIOD_EXPIRED:
+                    err_code = OrchestratorErrorCode.GRACE_PERIOD_EXPIRED
+                elif reserve_result.error_code == AccountingErrorCode.SUBSCRIPTION_NOT_FOUND:
+                    err_code = OrchestratorErrorCode.SUBSCRIPTION_NOT_FOUND
+                return OrchestrationResult(
+                    status=GenerationStatus.failed,
+                    task=task,
+                    error_code=err_code,
+                    error_message=reserve_result.message,
+                )
+            active_reservation = reserve_result.reservation
 
     # -------------------------------------------------------------------------
     # PHASE 3: Attempt Allocation ('claimed')
@@ -862,15 +994,44 @@ async def orchestrate_assistant_reply(
     resolved_provider_name = _resolve_provider_name(active_provider)
     llm_response: LLMResponse | None = None
     provider_error: Exception | None = None
+    managed_turn_outcome: ManagedTurnOutcome | None = None
 
     try:
-        llm_response = await active_provider.generate_reply(
-            messages=context_messages,
-            system_prompt=bounded_system_prompt,
-            temperature=settings.llm_temperature,
-            max_tokens=min(settings.llm_max_output_tokens, resolved_pricing.max_output_tokens),
-            timeout_seconds=settings.llm_timeout_seconds,
-        )
+        if is_paid_managed_gemini_mode:
+            from app.services.llm.managed_turn import (
+                execute_non_streaming_managed_gemini_turn,
+            )
+
+            assert entitlement is not None
+            assert credit_coordinator is not None
+            assert tenant_context is not None
+            assert credit_rate_schedule is not None
+            assert reservation_micro_credits is not None
+            managed_turn_outcome = await execute_non_streaming_managed_gemini_turn(
+                entitlement=entitlement,
+                provider=active_provider,
+                coordinator=credit_coordinator,
+                tenant=tenant_context,
+                billing_period_id=task.billing_period_id,
+                generation_task_id=task_id,
+                attempt_number=next_attempt_number,
+                schedule=credit_rate_schedule,
+                reservation_micro_credits=reservation_micro_credits,
+                messages=context_messages,
+                system_prompt=bounded_system_prompt,
+                temperature=settings.llm_temperature,
+                max_tokens=min(settings.llm_max_output_tokens, resolved_pricing.max_output_tokens),
+                timeout_seconds=settings.llm_timeout_seconds,
+            )
+            llm_response = managed_turn_outcome.response
+        else:
+            llm_response = await active_provider.generate_reply(
+                messages=context_messages,
+                system_prompt=bounded_system_prompt,
+                temperature=settings.llm_temperature,
+                max_tokens=min(settings.llm_max_output_tokens, resolved_pricing.max_output_tokens),
+                timeout_seconds=settings.llm_timeout_seconds,
+            )
     except asyncio.CancelledError:
         logger.warning(
             "Generation cancelled during provider I/O for task %s; quarantining to reconciliation_needed",
@@ -927,6 +1088,130 @@ async def orchestrate_assistant_reply(
                 error_code=OrchestratorErrorCode.STALE_LEASE_FENCED,
                 error_message="Worker was fenced due to expired lease token",
             )
+
+        # Branch M: Managed Gemini Credit-Ledger Turn Outcome
+        if is_paid_managed_gemini_mode:
+            from app.services.llm.managed_turn import ManagedTurnStatus
+
+            assert managed_turn_outcome is not None
+            if managed_turn_outcome.status != ManagedTurnStatus.COMPLETED:
+                err_msg = managed_turn_outcome.error_message or "Managed Gemini turn did not complete."
+                if managed_turn_outcome.status == ManagedTurnStatus.RECONCILIATION_REQUIRED:
+                    attempt2.provider = resolved_provider_name
+                    if managed_turn_outcome.response is not None:
+                        attempt2.status = GenerationAttemptStatus.completed
+                        attempt2.completed_at = current_time
+                        attempt2.response_content = managed_turn_outcome.response.content
+                        attempt2.latency_ms = max(
+                            0, getattr(managed_turn_outcome.response, "latency_ms", 0)
+                        )
+                        attempt2.provider_request_id = getattr(
+                            managed_turn_outcome.response, "request_id", None
+                        )
+                    else:
+                        attempt2.status = GenerationAttemptStatus.ambiguous
+                    attempt2.error_message = err_msg
+                    task2.status = GenerationTaskStatus.reconciliation_needed
+                    task2.last_error = err_msg
+                    err_code = (
+                        OrchestratorErrorCode.SETTLEMENT_FAILED
+                        if managed_turn_outcome.response is not None
+                        else OrchestratorErrorCode.TASK_QUARANTINED
+                    )
+                elif managed_turn_outcome.status == ManagedTurnStatus.INSUFFICIENT_CREDITS:
+                    attempt2.status = GenerationAttemptStatus.failed
+                    attempt2.error_message = err_msg
+                    task2.status = GenerationTaskStatus.failed
+                    task2.last_error = err_msg
+                    err_code = OrchestratorErrorCode.MANAGED_CREDITS_EXHAUSTED
+                elif managed_turn_outcome.status == ManagedTurnStatus.DEFINITE_PRE_DISPATCH_FAILURE:
+                    attempt2.status = GenerationAttemptStatus.failed
+                    attempt2.error_message = err_msg
+                    task2.status = GenerationTaskStatus.failed
+                    task2.last_error = err_msg
+                    err_code = OrchestratorErrorCode.PROVIDER_ERROR
+                else:
+                    attempt2.status = GenerationAttemptStatus.failed
+                    attempt2.error_message = err_msg
+                    task2.status = GenerationTaskStatus.failed
+                    task2.last_error = err_msg
+                    err_code = OrchestratorErrorCode.MANAGED_GEMINI_NOT_CONFIGURED
+                await db.commit()
+                return OrchestrationResult(
+                    status=GenerationStatus.failed,
+                    task=task2,
+                    attempt=attempt2,
+                    error_code=err_code,
+                    error_message=err_msg,
+                    managed_turn_outcome=managed_turn_outcome,
+                )
+
+            # Managed Gemini COMPLETED and already settled via CreditCoordinator
+            assert llm_response is not None
+            assert llm_response.usage is not None
+            p_tokens = llm_response.usage.prompt_tokens
+            cached_p_tokens = llm_response.usage.cached_prompt_tokens
+            c5m_p_tokens = llm_response.usage.cache_creation_5m_prompt_tokens
+            c1h_p_tokens = llm_response.usage.cache_creation_1h_prompt_tokens
+            c_tokens = llm_response.usage.completion_tokens
+            total_tokens = p_tokens + c_tokens
+            response_latency_ms = max(0, getattr(llm_response, "latency_ms", 0))
+            response_request_id = getattr(llm_response, "request_id", None)
+
+            attempt2.status = GenerationAttemptStatus.completed
+            attempt2.completed_at = current_time
+            attempt2.provider = resolved_provider_name
+            attempt2.response_content = llm_response.content
+            attempt2.prompt_tokens = p_tokens
+            attempt2.cached_prompt_tokens = cached_p_tokens
+            attempt2.cache_creation_5m_prompt_tokens = c5m_p_tokens
+            attempt2.cache_creation_1h_prompt_tokens = c1h_p_tokens
+            attempt2.completion_tokens = c_tokens
+            attempt2.cost_micros = 0
+            attempt2.latency_ms = response_latency_ms
+            attempt2.provider_request_id = response_request_id
+
+            assistant_msg = Message(
+                id=uuid.uuid4(),
+                conversation_id=conversation_id,
+                sender_type=MessageSenderType.assistant,
+                content=llm_response.content,
+                client_message_id=correlation_key,
+            )
+            db.add(assistant_msg)
+            task2.status = GenerationTaskStatus.completed
+
+            try:
+                await db.commit()
+                await db.refresh(assistant_msg)
+                return OrchestrationResult(
+                    status=GenerationStatus.completed,
+                    reply_message=assistant_msg,
+                    task=task2,
+                    attempt=attempt2,
+                    tokens_used=total_tokens,
+                    cost_micros=0,
+                    managed_turn_outcome=managed_turn_outcome,
+                )
+            except IntegrityError:
+                await db.rollback()
+                res_winner_msg = await db.execute(
+                    select(Message).where(
+                        Message.conversation_id == conversation_id,
+                        Message.client_message_id == correlation_key,
+                    )
+                )
+                winner_msg = res_winner_msg.scalar_one_or_none()
+                return OrchestrationResult(
+                    status=GenerationStatus.completed,
+                    reply_message=winner_msg,
+                    task=task2,
+                    attempt=attempt2,
+                    tokens_used=total_tokens,
+                    cost_micros=0,
+                    is_idempotent_replay=True,
+                    managed_turn_outcome=managed_turn_outcome,
+                )
 
         # Branch A: Provider Call Timed Out or Dropped (Ambiguous Outcome)
         if isinstance(provider_error, LLMTimeoutError):
@@ -1149,6 +1434,7 @@ async def orchestrate_assistant_reply(
                 usage_log=settle_result.usage_log,
                 tokens_used=total_tokens,
                 cost_micros=actual_cost_micros,
+                byok_accounting=byok_accounting_result,
             )
         except IntegrityError:
             # Concurrent winner inserted client_message_id first
@@ -1169,6 +1455,7 @@ async def orchestrate_assistant_reply(
                 tokens_used=total_tokens,
                 cost_micros=actual_cost_micros,
                 is_idempotent_replay=True,
+                byok_accounting=byok_accounting_result,
             )
     except asyncio.CancelledError:
         logger.warning(
@@ -1203,6 +1490,7 @@ async def orchestrate_assistant_reply(
 
             t_rec.status = GenerationTaskStatus.reconciliation_needed
             t_rec.last_error = f"Transaction 2 failed after provider dispatch: {exc}"
+            a_rec.provider = resolved_provider_name
             if llm_response is not None:
                 a_rec.status = GenerationAttemptStatus.completed
                 a_rec.completed_at = current_time
