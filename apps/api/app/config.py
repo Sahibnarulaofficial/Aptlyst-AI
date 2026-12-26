@@ -774,6 +774,15 @@ class Settings(BaseSettings):
     session_accounting_enabled: bool = False
     managed_gemini_runtime_enabled: bool = False
 
+    # Billing Lifecycle Background Worker Flags (Stage F.6.1, strictly disabled by default)
+    billing_event_queue_worker_enabled: bool = False
+    free_trial_expiry_worker_enabled: bool = False
+    purchased_credit_expiry_worker_enabled: bool = False
+    subscription_expiry_worker_enabled: bool = False
+    billing_worker_batch_limit: int = Field(default=50, ge=1, le=500)
+    billing_worker_max_duration_seconds: float = Field(default=60.0, gt=0.0, le=3600.0)
+    billing_worker_poll_interval_seconds: float = Field(default=30.0, gt=0.0, le=3600.0)
+
     # Operational Alert Delivery & Deduplication (Stage 2K-C, strictly opt-in)
     billing_health_alert_webhook_enabled: bool = False
     billing_health_alert_webhook_url: str = ""
