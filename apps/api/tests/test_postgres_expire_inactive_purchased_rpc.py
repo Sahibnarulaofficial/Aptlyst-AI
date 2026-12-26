@@ -587,9 +587,9 @@ def test_direct_rpc_execute_denied_for_non_billing_roles(pg16_rpc_env) -> None:
 
         # Runtime/Supabase roles are denied EXECUTE (SQLSTATE 42501)
         for role in ("anon", "authenticated", "service_role", "aptlyst_app"):
-            with conn.begin_nested():
-                conn.execute(text(f"SET LOCAL ROLE {role}"))
-                with pytest.raises(DBAPIError) as exc_info:
+            with pytest.raises(DBAPIError) as exc_info:
+                with conn.begin_nested():
+                    conn.execute(text(f"SET LOCAL ROLE {role}"))
                     conn.execute(
                         text(
                             "SELECT * FROM billing_ledger.expire_inactive_purchased_account("
@@ -597,7 +597,7 @@ def test_direct_rpc_execute_denied_for_non_billing_roles(pg16_rpc_env) -> None:
                         ),
                         {"o": org_id, "s": sub_id, "ac": acct_id, "b": bp_id, "a": actor_id},
                     )
-                assert _sqlstate(exc_info.value) == "42501", f"Expected 42501 for role {role}"
+            assert _sqlstate(exc_info.value) == "42501", f"Expected 42501 for role {role}"
 
 
 def test_direct_rpc_stale_expiry_after_reactivation_rejected(pg16_rpc_env) -> None:
