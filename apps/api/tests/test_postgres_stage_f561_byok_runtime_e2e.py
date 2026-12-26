@@ -172,7 +172,18 @@ async def _add_visitor_msg(factory, conv_id: uuid.UUID, content: str) -> Message
 
 
 @pytest.mark.asyncio
-async def test_pg16_byok_non_streaming_and_streaming_e2e_with_aptlyst_app_security() -> None:
+async def test_pg16_byok_non_streaming_and_streaming_e2e_with_aptlyst_app_security(monkeypatch) -> None:
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "environment", "test")
+    monkeypatch.setattr(settings, "llm_provider", "mock")
+    monkeypatch.setattr(settings, "llm_model", "mock-gpt-4o-mini")
+    monkeypatch.setattr(settings, "llm_max_context_messages", 10)
+    monkeypatch.setattr(settings, "llm_temperature", 0.7)
+    monkeypatch.setattr(settings, "llm_max_output_tokens", 1000)
+    monkeypatch.setattr(settings, "llm_timeout_seconds", 10.0)
+    monkeypatch.setattr(settings, "managed_gemini_runtime_enabled", False)
+
     engine = create_async_engine(POSTGRES_TEST_URL, future=True)
     factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     try:
