@@ -250,7 +250,7 @@ async def test_cross_tenant_env_mismatch_and_excluded_events_fail_closed() -> No
             org_id=org_id,
             sub_id=sub_id,
             period_id=bp_id,
-            event_type=InternalBillingEventType.TOP_UP_PURCHASED,
+            event_type=InternalBillingEventType.PAYMENT_SUCCEEDED,
         ),
         tenant=VerifiedTenantContext(organization_id=org_id, source="system_billing"),
         credit_client=client,

@@ -51,6 +51,7 @@ SUPPORTED_QUEUE_EVENT_TYPES: frozenset[InternalBillingEventType] = frozenset(
         InternalBillingEventType.SUBSCRIPTION_CANCELED,
         InternalBillingEventType.SUBSCRIPTION_EXPIRED,
         InternalBillingEventType.SUBSCRIPTION_REACTIVATED,
+        InternalBillingEventType.TOP_UP_PURCHASED,
     }
 )
 
@@ -108,6 +109,7 @@ def compute_event_payload_sha256(event: InternalBillingEvent) -> str:
         "source_reference": event.source_reference,
         "actor_user_id": str(event.actor_user_id).lower(),
         "approved_monthly_sessions": event.approved_monthly_sessions,
+        "top_up_micro_credits": event.top_up_micro_credits,
         "audit_metadata": event.audit_metadata,
     }
     raw = json.dumps(

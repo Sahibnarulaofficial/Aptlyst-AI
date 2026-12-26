@@ -504,6 +504,55 @@ class CreditLedgerRPCClient:
             fn=_run,
         )
 
+    async def expire_inactive_purchased_account(
+        self,
+        *,
+        tenant: VerifiedTenantContext,
+        subscription_id: uuid.UUID,
+        credit_account_id: uuid.UUID,
+        billing_period_id: uuid.UUID,
+        idempotency_key: str,
+        actor_user_id: uuid.UUID,
+        ttl_seconds: int | None = None,
+    ) -> CreditLifecycleEventRecord:
+        """Atomically verify subscription inactivity + 10d deadline and expire a purchased account."""
+        async def _run(session: AsyncSession) -> CreditLifecycleEventRecord:
+            token = self._signer.sign_admin_token(
+                tenant=tenant,
+                operation="expiry",
+                credit_account_id=credit_account_id,
+                billing_period_id=billing_period_id,
+                pool_type="purchased",
+                idempotency_key=idempotency_key,
+                actor_user_id=actor_user_id,
+                ttl_seconds=ttl_seconds,
+            )
+            res = await session.execute(
+                text(
+                    "SELECT * FROM billing_ledger.expire_inactive_purchased_account("
+                    ":p_organization_id, :p_subscription_id, :p_credit_account_id, "
+                    ":p_billing_period_id, :p_idempotency_key, :p_actor_user_id, :p_auth_token)"
+                ),
+                {
+                    "p_organization_id": tenant.organization_id,
+                    "p_subscription_id": subscription_id,
+                    "p_credit_account_id": credit_account_id,
+                    "p_billing_period_id": billing_period_id,
+                    "p_idempotency_key": idempotency_key,
+                    "p_actor_user_id": actor_user_id,
+                    "p_auth_token": token,
+                },
+            )
+            return _validate_row(res.mappings().one_or_none(), CreditLifecycleEventRecord, request_id=tenant.request_id)
+
+        return await self._execute_with_retry(
+            scope="billing",
+            factory=self._billing_session_factory,
+            op_name="expire_inactive_purchased_account",
+            request_id=tenant.request_id,
+            fn=_run,
+        )
+
     async def reverse_ledger_entry(
         self,
         *,

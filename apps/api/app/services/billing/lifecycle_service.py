@@ -97,6 +97,7 @@ _SUPPORTED_MUTATING_EVENTS: frozenset[InternalBillingEventType] = (
         {
             InternalBillingEventType.SUBSCRIPTION_ACTIVATED,
             InternalBillingEventType.SUBSCRIPTION_RENEWED,
+            InternalBillingEventType.TOP_UP_PURCHASED,
         }
     )
     | _SUBSCRIPTION_TRANSITION_EVENTS
@@ -121,6 +122,7 @@ class InternalBillingEvent(BaseModel):
     source_reference: str = Field(..., min_length=1, max_length=128)
     actor_user_id: uuid.UUID
     approved_monthly_sessions: int | None = None
+    top_up_micro_credits: int | None = None
     audit_metadata: dict[str, str | int | bool | None] = Field(default_factory=dict)
 
     @field_validator("effective_at")
@@ -145,6 +147,19 @@ class InternalBillingEvent(BaseModel):
             return None
         if isinstance(v, bool) or not isinstance(v, int) or v < 0:
             raise ValueError("approved_monthly_sessions must be a non-negative integer or None.")
+        return v
+
+    @field_validator("top_up_micro_credits", mode="before")
+    @classmethod
+    def _validate_top_up_micros(cls, v: Any) -> int | None:
+        if v is None:
+            return None
+        from app.services.billing.credit_conversion import MAX_MICRO_CREDITS
+
+        if isinstance(v, bool) or not isinstance(v, int) or v <= 0 or v > MAX_MICRO_CREDITS:
+            raise ValueError(
+                "top_up_micro_credits must be a positive integer within ledger limits or None."
+            )
         return v
 
 
@@ -257,6 +272,16 @@ async def process_internal_billing_event(
             subscription_id=event.subscription_id,
             billing_period_id=event.billing_period_id,
             message=f"Event type '{event.event_type.value}' is excluded from Stage F.5.2.",
+        )
+
+    if event.event_type == InternalBillingEventType.TOP_UP_PURCHASED:
+        from app.services.billing.purchased_credits import grant_purchased_top_up
+
+        return await grant_purchased_top_up(
+            db,
+            event=event,
+            tenant=tenant,
+            credit_client=credit_client,
         )
 
     if event.event_type in _SUBSCRIPTION_TRANSITION_EVENTS:
