@@ -363,8 +363,8 @@ def test_direct_rpc_rejects_before_10_days(pg16_rpc_env) -> None:
             conn, status="canceled", inactive_interval="9 days 23 hours 59 minutes"
         )
         acct_id = _provision_and_grant_purchased(conn, pg16_rpc_env, org_id, bp_id, actor_id, 100)
-        with conn.begin_nested():
-            with pytest.raises(DBAPIError, match="purchased_credit_expiry_not_due"):
+        with pytest.raises(DBAPIError, match="purchased_credit_expiry_not_due"):
+            with conn.begin_nested():
                 _call_expire_rpc(
                     conn, pg16_rpc_env,
                     org_id=org_id, sub_id=sub_id, acct_id=acct_id, bp_id=bp_id,
@@ -540,8 +540,8 @@ def test_direct_rpc_cross_tenant_wrong_subscription_and_invalid_token(pg16_rpc_e
         acct_a = _provision_and_grant_purchased(conn, pg16_rpc_env, org_a, bp_a, actor_a, 50)
 
         # Wrong subscription (belongs to org_b)
-        with conn.begin_nested():
-            with pytest.raises(DBAPIError, match="subscription_not_found_for_organization"):
+        with pytest.raises(DBAPIError, match="subscription_not_found_for_organization"):
+            with conn.begin_nested():
                 _call_expire_rpc(
                     conn, pg16_rpc_env,
                     org_id=org_a, sub_id=sub_b, acct_id=acct_a, bp_id=bp_a,
@@ -549,8 +549,8 @@ def test_direct_rpc_cross_tenant_wrong_subscription_and_invalid_token(pg16_rpc_e
                 )
 
         # Cross-tenant org mismatch (org_b token against org_a account)
-        with conn.begin_nested():
-            with pytest.raises(DBAPIError):
+        with pytest.raises(DBAPIError):
+            with conn.begin_nested():
                 _call_expire_rpc(
                     conn, pg16_rpc_env,
                     org_id=org_b, sub_id=sub_a, acct_id=acct_a, bp_id=bp_a,
@@ -558,8 +558,8 @@ def test_direct_rpc_cross_tenant_wrong_subscription_and_invalid_token(pg16_rpc_e
                 )
 
         # Invalid HMAC token
-        with conn.begin_nested():
-            with pytest.raises(DBAPIError):
+        with pytest.raises(DBAPIError):
+            with conn.begin_nested():
                 _call_expire_rpc(
                     conn, pg16_rpc_env,
                     org_id=org_a, sub_id=sub_a, acct_id=acct_a, bp_id=bp_a,
@@ -608,8 +608,8 @@ def test_direct_rpc_stale_expiry_after_reactivation_rejected(pg16_rpc_env) -> No
         )
         acct_id = _provision_and_grant_purchased(conn, pg16_rpc_env, org_id, bp_id, actor_id, 60)
 
-        with conn.begin_nested():
-            with pytest.raises(DBAPIError, match="subscription_not_inactive"):
+        with pytest.raises(DBAPIError, match="subscription_not_inactive"):
+            with conn.begin_nested():
                 _call_expire_rpc(
                     conn, pg16_rpc_env,
                     org_id=org_id, sub_id=sub_id, acct_id=acct_id, bp_id=bp_id,
