@@ -55,8 +55,8 @@ def _pricing(model_name: str, provider: str) -> ModelPricing:
     return ModelPricing(
         model_name=model_name,
         pricing_version=f"byok-test-{provider}",
-        input_cost_per_1m_micros=100_000,
-        output_cost_per_1m_micros=200_000,
+        input_rate_micros_per_million=100_000,
+        output_rate_micros_per_million=200_000,
         max_input_tokens=8_000,
         max_output_tokens=2_000,
     )
