@@ -209,6 +209,7 @@ async def test_pg16_byok_non_streaming_and_streaming_e2e_with_aptlyst_app_securi
                     conversation_id=conv_id,
                     visitor_message=msg,
                     pricing=_pricing(model, prov),
+                    provider=mock_provider,
                     expected_tenant_org_id=org_id,
                     byok_config=byok_cfg,
                     byok_provider_factory=lambda _cfg, p=mock_provider: p,
@@ -223,6 +224,7 @@ async def test_pg16_byok_non_streaming_and_streaming_e2e_with_aptlyst_app_securi
                     conversation_id=conv_id,
                     visitor_message=msg,
                     pricing=_pricing(model, prov),
+                    provider=mock_provider,
                     expected_tenant_org_id=org_id,
                     byok_config=byok_cfg,
                     byok_provider_factory=lambda _cfg, p=mock_provider: p,
@@ -268,6 +270,7 @@ async def test_pg16_byok_non_streaming_and_streaming_e2e_with_aptlyst_app_securi
                     conversation_id=conv_id,
                     visitor_message=msg,
                     pricing=_pricing("gpt-4o", "openai"),
+                    provider=mock_provider,
                     expected_tenant_org_id=org_id,
                     byok_config=byok_cfg,
                     byok_provider_factory=lambda _cfg, p=mock_provider: p,
@@ -303,6 +306,7 @@ async def test_pg16_byok_non_streaming_and_streaming_e2e_with_aptlyst_app_securi
                     conversation_id=conv_id,
                     visitor_message=s_msg,
                     pricing=_pricing("claude-3-5-sonnet", "claude"),
+                    provider=s_prov,
                     expected_tenant_org_id=org_id,
                     byok_config=s_cfg,
                     byok_provider_factory=lambda _cfg, p=s_prov: p,
@@ -319,6 +323,7 @@ async def test_pg16_byok_non_streaming_and_streaming_e2e_with_aptlyst_app_securi
                     conversation_id=conv_id,
                     visitor_message=s_msg,
                     pricing=_pricing("claude-3-5-sonnet", "claude"),
+                    provider=s_prov,
                     expected_tenant_org_id=org_id,
                     byok_config=s_cfg,
                     byok_provider_factory=lambda _cfg, p=s_prov: p,
@@ -352,7 +357,7 @@ async def test_pg16_byok_non_streaming_and_streaming_e2e_with_aptlyst_app_securi
                 ev
                 async for ev in stream_assistant_reply(
                     s, chatbot=bot, conversation_id=conv_id, visitor_message=p_msg,
-                    pricing=_pricing("gpt-4o", "openai"), expected_tenant_org_id=org_id,
+                    pricing=_pricing("gpt-4o", "openai"), provider=p_prov, expected_tenant_org_id=org_id,
                     byok_config=p_cfg, byok_provider_factory=lambda _cfg, p=p_prov: p,
                 )
             ]
@@ -377,7 +382,7 @@ async def test_pg16_byok_non_streaming_and_streaming_e2e_with_aptlyst_app_securi
                 ev
                 async for ev in stream_assistant_reply(
                     s, chatbot=bot, conversation_id=conv_id, visitor_message=m_msg,
-                    pricing=_pricing("gemini-2.5-flash", "gemini"), expected_tenant_org_id=org_id,
+                    pricing=_pricing("gemini-2.5-flash", "gemini"), provider=m_prov, expected_tenant_org_id=org_id,
                     byok_config=m_cfg, byok_provider_factory=lambda _cfg, p=m_prov: p,
                 )
             ]
@@ -403,7 +408,7 @@ async def test_pg16_byok_non_streaming_and_streaming_e2e_with_aptlyst_app_securi
                     ev
                     async for ev in stream_assistant_reply(
                         s, chatbot=bot, conversation_id=conv_id, visitor_message=iso_msg,
-                        pricing=_pricing("gpt-4o", "openai"), expected_tenant_org_id=org_id,
+                        pricing=_pricing("gpt-4o", "openai"), provider=iso_prov, expected_tenant_org_id=org_id,
                         byok_config=p_cfg, byok_provider_factory=lambda _cfg, p=iso_prov: p,
                     )
                 ]
