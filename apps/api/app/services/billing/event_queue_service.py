@@ -392,10 +392,11 @@ async def finalize_billing_event(
     if row is None:
         return FinalizationResult(applied=False, status="not_found", event_id=event_id, reason="event_not_found")
     if row.status != "processing" or row.lease_token != lease_token:
+        cur_status = row.status
         await db.rollback()
         return FinalizationResult(
             applied=False,
-            status=row.status,
+            status=cur_status,
             event_id=event_id,
             reason="stale_lease_fenced",
         )
@@ -434,16 +435,17 @@ async def finalize_billing_event(
         )
 
     # Permanent failure OR max_attempts exhausted -> dead_letter
+    final_reason = safe_err or "permanent_failure"
     row.status = "dead_letter"
     row.processed_at = current_time
     row.next_retry_at = None
-    row.last_error = safe_err or "permanent_failure"
+    row.last_error = final_reason
     await db.commit()
     return FinalizationResult(
         applied=False,
         status="dead_letter",
         event_id=event_id,
-        reason=row.last_error,
+        reason=final_reason,
     )
 
 
