@@ -74,6 +74,10 @@ async def create_chatbot(
     """
     await _require_org_role(org_id, current_user.id, db, minimum_role=MemberRole.member)
 
+    from app.services.billing.trial_lifecycle import enforce_dashboard_mutation_access
+
+    await enforce_dashboard_mutation_access(db, organization_id=org_id)
+
     bot = Chatbot(
         organization_id=org_id,
         name=body.name,
@@ -161,6 +165,10 @@ async def update_chatbot(
     """
     await _require_org_role(org_id, current_user.id, db, minimum_role=MemberRole.member)
 
+    from app.services.billing.trial_lifecycle import enforce_dashboard_mutation_access
+
+    await enforce_dashboard_mutation_access(db, organization_id=org_id)
+
     update_data = body.model_dump(exclude_unset=True)
     if not update_data:
         raise HTTPException(
@@ -214,6 +222,10 @@ async def delete_chatbot(
     Requires member role or higher in the organization. Returns 404 if not found or non-member.
     """
     await _require_org_role(org_id, current_user.id, db, minimum_role=MemberRole.member)
+
+    from app.services.billing.trial_lifecycle import enforce_dashboard_mutation_access
+
+    await enforce_dashboard_mutation_access(db, organization_id=org_id)
 
     result = await db.execute(
         select(Chatbot).where(

@@ -52,6 +52,7 @@ SUPPORTED_QUEUE_EVENT_TYPES: frozenset[InternalBillingEventType] = frozenset(
         InternalBillingEventType.SUBSCRIPTION_EXPIRED,
         InternalBillingEventType.SUBSCRIPTION_REACTIVATED,
         InternalBillingEventType.TOP_UP_PURCHASED,
+        InternalBillingEventType.SESSION_PACK_PURCHASED,
     }
 )
 
@@ -110,6 +111,8 @@ def compute_event_payload_sha256(event: InternalBillingEvent) -> str:
         "actor_user_id": str(event.actor_user_id).lower(),
         "approved_monthly_sessions": event.approved_monthly_sessions,
         "top_up_micro_credits": event.top_up_micro_credits,
+        "session_pack_quantity": event.session_pack_quantity,
+        "session_pack_purchase_reference": event.session_pack_purchase_reference,
         "audit_metadata": event.audit_metadata,
     }
     raw = json.dumps(
@@ -468,6 +471,8 @@ async def execute_claimed_billing_event(
     claimed: ClaimedBillingEvent,
     tenant: VerifiedTenantContext,
     credit_client: CreditLedgerRPCClient,
+    billing_db: AsyncSession | None = None,
+    session_pack_auth_token: str | None = None,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     now: datetime | None = None,
 ) -> FinalizationResult:
@@ -489,6 +494,8 @@ async def execute_claimed_billing_event(
             event=event,
             tenant=tenant,
             credit_client=credit_client,
+            billing_db=billing_db,
+            session_pack_auth_token=session_pack_auth_token,
         )
     except _PERMANENT_ERROR_TYPES as exc:
         return await finalize_billing_event(

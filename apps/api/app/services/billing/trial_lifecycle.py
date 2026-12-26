@@ -485,3 +485,27 @@ async def require_dashboard_mutation_entitlement(
             "Dashboard is in read-only mode because the trial or subscription is inactive."
         )
     return decision
+
+
+async def enforce_dashboard_mutation_access(
+    db: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+) -> DashboardAccessDecision:
+    """FastAPI-friendly wrapper enforcing read-only mode for expired trials."""
+    from fastapi import HTTPException, status
+    from app.config import settings, validate_deployment_environment
+
+    _, is_prod = validate_deployment_environment(getattr(settings, "environment", None))
+    env = "live" if is_prod else "test"
+    try:
+        return await require_dashboard_mutation_entitlement(
+            db,
+            organization_id=organization_id,
+            environment=env,
+        )
+    except TrialEntitlementRequiredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc

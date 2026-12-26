@@ -142,21 +142,37 @@ async def setup_initial_organization(
             role=MemberRole.owner,
         )
         db.add(membership)
+        await db.flush()
 
-        initial_billing_period = OrganizationBillingPeriod(
-            organization_id=org.id,
-            period_start=now,
-            period_end=now + timedelta(days=30),
-            plan_tier="free",
-            monthly_token_quota=settings.default_free_monthly_token_quota,
-            tokens_used=0,
-            tokens_reserved=0,
-            cost_micros_used=0,
-            cost_micros_reserved=0,
-            is_active=True,
-            is_blocked=False,
-        )
-        db.add(initial_billing_period)
+        # On PostgreSQL for non-paid signups, provision the authoritative 7-day
+        # Groq-only free trial (no payment method, monthly_token_quota=0,
+        # advisory-locked against duplicates) via Stage F.5.5.4D start_free_trial.
+        if bind is not None and bind.dialect.name == "postgresql" and not current_user.is_paid:
+            from app.config import validate_deployment_environment
+            from app.services.billing.trial_lifecycle import start_free_trial
+
+            _, is_prod = validate_deployment_environment(getattr(settings, "environment", None))
+            await start_free_trial(
+                db,
+                organization_id=org.id,
+                environment="live" if is_prod else "test",
+                now=now,
+            )
+        else:
+            initial_billing_period = OrganizationBillingPeriod(
+                organization_id=org.id,
+                period_start=now,
+                period_end=now + timedelta(days=30),
+                plan_tier="free",
+                monthly_token_quota=settings.default_free_monthly_token_quota,
+                tokens_used=0,
+                tokens_reserved=0,
+                cost_micros_used=0,
+                cost_micros_reserved=0,
+                is_active=True,
+                is_blocked=False,
+            )
+            db.add(initial_billing_period)
 
         await db.commit()
         await db.refresh(org)
@@ -198,6 +214,10 @@ async def update_organization(
 ) -> OrganizationOut:
     """Update organization name. Requires admin or owner role."""
     await _require_org_role(org_id, current_user.id, db, minimum_role=MemberRole.admin)
+
+    from app.services.billing.trial_lifecycle import enforce_dashboard_mutation_access
+
+    await enforce_dashboard_mutation_access(db, organization_id=org_id)
 
     result = await db.execute(select(Organization).where(Organization.id == org_id))
     org = result.scalar_one_or_none()

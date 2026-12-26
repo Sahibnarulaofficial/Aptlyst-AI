@@ -81,6 +81,7 @@ class InternalBillingEventType(str, enum.Enum):
     SUBSCRIPTION_EXPIRED = "subscription_expired"
     SUBSCRIPTION_REACTIVATED = "subscription_reactivated"
     TOP_UP_PURCHASED = "top_up_purchased"
+    SESSION_PACK_PURCHASED = "session_pack_purchased"
 
 
 _SUBSCRIPTION_TRANSITION_EVENTS: frozenset[InternalBillingEventType] = frozenset(
@@ -98,6 +99,7 @@ _SUPPORTED_MUTATING_EVENTS: frozenset[InternalBillingEventType] = (
             InternalBillingEventType.SUBSCRIPTION_ACTIVATED,
             InternalBillingEventType.SUBSCRIPTION_RENEWED,
             InternalBillingEventType.TOP_UP_PURCHASED,
+            InternalBillingEventType.SESSION_PACK_PURCHASED,
         }
     )
     | _SUBSCRIPTION_TRANSITION_EVENTS
@@ -123,6 +125,8 @@ class InternalBillingEvent(BaseModel):
     actor_user_id: uuid.UUID
     approved_monthly_sessions: int | None = None
     top_up_micro_credits: int | None = None
+    session_pack_quantity: int | None = None
+    session_pack_purchase_reference: str | None = None
     audit_metadata: dict[str, str | int | bool | None] = Field(default_factory=dict)
 
     @field_validator("effective_at")
@@ -148,6 +152,25 @@ class InternalBillingEvent(BaseModel):
         if isinstance(v, bool) or not isinstance(v, int) or v < 0:
             raise ValueError("approved_monthly_sessions must be a non-negative integer or None.")
         return v
+
+    @field_validator("session_pack_quantity", mode="before")
+    @classmethod
+    def _validate_session_pack_quantity(cls, v: Any) -> int | None:
+        if v is None:
+            return None
+        if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+            raise ValueError("session_pack_quantity must be a positive integer or None.")
+        return v
+
+    @field_validator("session_pack_purchase_reference")
+    @classmethod
+    def _validate_session_pack_ref(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        clean = v.strip()
+        if not clean or len(clean) > 128:
+            raise ValueError("session_pack_purchase_reference must be 1..128 non-whitespace chars.")
+        return clean
 
     @field_validator("top_up_micro_credits", mode="before")
     @classmethod
@@ -252,6 +275,8 @@ async def process_internal_billing_event(
     event: InternalBillingEvent,
     tenant: VerifiedTenantContext,
     credit_client: CreditLedgerRPCClient,
+    billing_db: AsyncSession | None = None,
+    session_pack_auth_token: str | None = None,
 ) -> BillingLifecycleResult:
     """Validate and execute one payment-independent internal billing event.
 
@@ -272,6 +297,40 @@ async def process_internal_billing_event(
             subscription_id=event.subscription_id,
             billing_period_id=event.billing_period_id,
             message=f"Event type '{event.event_type.value}' is excluded from Stage F.5.2.",
+        )
+
+    if event.event_type == InternalBillingEventType.SESSION_PACK_PURCHASED:
+        from app.services.billing.session_packs import grant_prepaid_session_pack_purchase
+
+        if event.session_pack_quantity is None or event.session_pack_purchase_reference is None:
+            raise BillingLifecycleValidationError(
+                "session_pack_quantity and session_pack_purchase_reference are required for session_pack_purchased."
+            )
+        if billing_db is None or not session_pack_auth_token:
+            raise BillingLifecycleValidationError(
+                "billing_db and HMAC session_pack_auth_token are required for session_pack_purchased."
+            )
+        pack_ev = await grant_prepaid_session_pack_purchase(
+            db,
+            billing_db=billing_db,
+            tenant=tenant,
+            subscription_id=event.subscription_id,
+            billing_period_id=event.billing_period_id,
+            environment=event.environment,
+            granted_sessions=event.session_pack_quantity,
+            purchase_reference=event.session_pack_purchase_reference,
+            idempotency_key=event.idempotency_key,
+            actor_user_id=event.actor_user_id,
+            auth_token=session_pack_auth_token,
+        )
+        return BillingLifecycleResult(
+            event_id=event.event_id,
+            event_type=event.event_type,
+            status="applied",
+            organization_id=tenant.organization_id,
+            subscription_id=event.subscription_id,
+            billing_period_id=event.billing_period_id,
+            message=f"Prepaid session pack granted (pack_id={pack_ev.pack_id}, sessions={pack_ev.granted_sessions}).",
         )
 
     if event.event_type == InternalBillingEventType.TOP_UP_PURCHASED:
