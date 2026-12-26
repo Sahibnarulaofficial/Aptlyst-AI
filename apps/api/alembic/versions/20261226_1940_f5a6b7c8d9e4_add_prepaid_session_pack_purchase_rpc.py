@@ -318,7 +318,9 @@ def upgrade() -> None:
 
             -- 2. Org-level transaction-scoped advisory lock (deadlock-free serialization)
             PERFORM pg_catalog.pg_advisory_xact_lock(
-                pg_catalog.hashtextextended(p_organization_id::text || ':prepaid_session_pack', 0)
+                pg_catalog.hashtextextended(
+                    p_organization_id::text || pg_catalog.chr(58) || 'prepaid_session_pack', 0
+                )
             );
 
             -- 3. Idempotent replay check on append-only events table
