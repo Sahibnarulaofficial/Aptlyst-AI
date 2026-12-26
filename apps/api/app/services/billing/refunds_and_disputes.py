@@ -365,16 +365,20 @@ async def apply_approved_session_pack_refund(
             "Requested session refund exceeds unused balance; consumed sessions are non-refundable."
         )
 
-    pack.granted_sessions -= requested_sessions
-    if pack.granted_sessions <= pack.consumed_sessions:
+    if requested_sessions == unused:
+        # Preserve original granted_sessions provenance on full unused refund; mark voided.
         pack.status = "voided"
+        remaining_after = 0
+    else:
+        pack.granted_sessions -= requested_sessions
+        remaining_after = max(0, pack.granted_sessions - pack.consumed_sessions)
     approval.status = "applied"
     await db.commit()
 
     return SessionPackRefundResult(
         pack_id=pack.id,
         refunded_sessions=requested_sessions,
-        remaining_sessions=max(0, pack.granted_sessions - pack.consumed_sessions),
+        remaining_sessions=remaining_after,
         pack_status=pack.status,
     )
 
