@@ -99,7 +99,7 @@ def test_alembic_single_head_and_migration_security_clauses() -> None:
     cfg = Config(str(API_DIR / "alembic.ini"))
     cfg.set_main_option("script_location", str(API_DIR / "alembic"))
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["f5a6b7c8d9e4"]
+    assert script.get_heads() == ["a1b2c3d4e5f0"]
 
     spec = importlib.util.spec_from_file_location("mig_f3", MIGRATION_PATH)
     assert spec is not None and spec.loader is not None
