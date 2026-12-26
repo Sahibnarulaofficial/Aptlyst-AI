@@ -87,7 +87,9 @@ jobs:
             --junitxml=test-results-stagef44.xml \
             tests/test_stage_f44_session_accounting.py \
             tests/test_postgres_stage_f44_session_accounting.py \
-            tests/test_stage_f3_schema_models.py
+            tests/test_stage_f3_schema_models.py \
+            tests/test_stage_f52_billing_lifecycle.py \
+            tests/test_postgres_stage_f52_billing_lifecycle.py
 
       - name: Upload Stage F.4.4 JUnit artifact
         if: always()
