@@ -1221,6 +1221,22 @@ async def orchestrate_assistant_reply(
             attempt2.error_message = str(provider_error)
             task2.status = GenerationTaskStatus.reconciliation_needed
             task2.last_error = f"Provider request timed out after dispatch: {provider_error}"
+            if is_paid_byok_mode:
+                from app.services.billing.byok_usage import safe_record_byok_usage
+
+                await safe_record_byok_usage(
+                    db,
+                    organization_id=chatbot.organization_id,
+                    chatbot_id=chatbot.id,
+                    conversation_id=conversation_id,
+                    request_correlation_id=correlation_key,
+                    provider=resolved_provider_name,
+                    model_name=effective_model_name,
+                    delivery_mode="non_streaming",
+                    outcome="timeout_or_cancelled",
+                    usage=None,
+                    provider_error_class="LLMTimeoutError",
+                )
             # Reservation liability is PRESERVED; never released
             await db.commit()
             return OrchestrationResult(
@@ -1275,6 +1291,22 @@ async def orchestrate_assistant_reply(
                         task2.last_error = (
                             f"Definite provider rejection but reservation release failed: {release_res.message}"
                         )
+                if is_paid_byok_mode:
+                    from app.services.billing.byok_usage import safe_record_byok_usage
+
+                    await safe_record_byok_usage(
+                        db,
+                        organization_id=chatbot.organization_id,
+                        chatbot_id=chatbot.id,
+                        conversation_id=conversation_id,
+                        request_correlation_id=correlation_key,
+                        provider=resolved_provider_name,
+                        model_name=effective_model_name,
+                        delivery_mode="non_streaming",
+                        outcome="pre_dispatch_failure",
+                        usage=None,
+                        provider_error_class=type(provider_error).__name__,
+                    )
                 await db.commit()
                 return OrchestrationResult(
                     status=GenerationStatus.failed,
@@ -1296,6 +1328,22 @@ async def orchestrate_assistant_reply(
                 attempt2.error_message = str(provider_error)
                 task2.status = GenerationTaskStatus.reconciliation_needed
                 task2.last_error = f"Provider failure with uncertain liability: {provider_error}"
+                if is_paid_byok_mode:
+                    from app.services.billing.byok_usage import safe_record_byok_usage
+
+                    await safe_record_byok_usage(
+                        db,
+                        organization_id=chatbot.organization_id,
+                        chatbot_id=chatbot.id,
+                        conversation_id=conversation_id,
+                        request_correlation_id=correlation_key,
+                        provider=resolved_provider_name,
+                        model_name=effective_model_name,
+                        delivery_mode="non_streaming",
+                        outcome="provider_failure",
+                        usage=None,
+                        provider_error_class=type(provider_error).__name__,
+                    )
                 # Reservation liability is retained; never released without reconciliation
                 await db.commit()
                 return OrchestrationResult(
@@ -1420,6 +1468,28 @@ async def orchestrate_assistant_reply(
             client_message_id=correlation_key,
         )
         db.add(assistant_msg)
+
+        if is_paid_byok_mode:
+            from app.services.billing.byok_usage import safe_record_byok_usage
+
+            _, byok_persist_err = await safe_record_byok_usage(
+                db,
+                organization_id=chatbot.organization_id,
+                chatbot_id=chatbot.id,
+                conversation_id=conversation_id,
+                request_correlation_id=correlation_key,
+                provider=resolved_provider_name,
+                model_name=response_model,
+                delivery_mode="non_streaming",
+                outcome="completed",
+                usage=llm_response.usage,
+            )
+            if byok_persist_err is not None:
+                logger.warning(
+                    "BYOK usage persistence failed after completed inference for task %s: %s",
+                    task2.id,
+                    type(byok_persist_err).__name__,
+                )
 
         task2.status = GenerationTaskStatus.completed
 

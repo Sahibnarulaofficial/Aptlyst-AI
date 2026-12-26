@@ -108,6 +108,7 @@ jobs:
             tests/test_stage_f554d_trial_lifecycle.py \
             tests/test_postgres_stage_f554d_trial_lifecycle.py \
             tests/test_stage_f554e_byok_usage.py \
+            tests/test_stage_f554e_byok_runtime_wiring.py \
             tests/test_postgres_stage_f554e_byok_usage.py
 
       - name: Upload Stage F.4.4 JUnit artifact

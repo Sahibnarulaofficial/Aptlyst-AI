@@ -944,6 +944,22 @@ async def stream_assistant_reply(
                     if not rel_res.success:
                         task2.status = GenerationTaskStatus.reconciliation_needed
                         task2.last_error = f"Definite rejection release failed: {rel_res.message}"
+                if is_paid_byok_mode:
+                    from app.services.billing.byok_usage import safe_record_byok_usage
+
+                    await safe_record_byok_usage(
+                        db,
+                        organization_id=chatbot.organization_id,
+                        chatbot_id=chatbot.id,
+                        conversation_id=conversation_id,
+                        request_correlation_id=correlation_key,
+                        provider=resolved_provider_name,
+                        model_name=resolved_pricing.model_name,
+                        delivery_mode="streaming",
+                        outcome="pre_dispatch_failure",
+                        usage=None,
+                        provider_error_class=type(stream_error).__name__,
+                    )
                 await db.commit()
                 yield _error_event(OrchestratorErrorCode.PROVIDER_ERROR)
                 return
@@ -953,6 +969,27 @@ async def stream_assistant_reply(
             attempt2.error_message = str(stream_error)
             task2.status = GenerationTaskStatus.reconciliation_needed
             task2.last_error = f"Uncertain streaming failure: {stream_error}"
+            if is_paid_byok_mode:
+                from app.services.billing.byok_usage import safe_record_byok_usage
+
+                stream_outcome = (
+                    "timeout_or_cancelled"
+                    if isinstance(stream_error, LLMTimeoutError)
+                    else ("partial_stream" if len(chunks) > 0 else "provider_failure")
+                )
+                await safe_record_byok_usage(
+                    db,
+                    organization_id=chatbot.organization_id,
+                    chatbot_id=chatbot.id,
+                    conversation_id=conversation_id,
+                    request_correlation_id=correlation_key,
+                    provider=resolved_provider_name,
+                    model_name=resolved_pricing.model_name,
+                    delivery_mode="streaming",
+                    outcome=stream_outcome,
+                    usage=None,
+                    provider_error_class=type(stream_error).__name__,
+                )
             await db.commit()
             yield _error_event(
                 OrchestratorErrorCode.PROVIDER_TIMEOUT
@@ -969,6 +1006,21 @@ async def stream_assistant_reply(
             attempt2.error_message = "Stream ended without terminal usage event"
             task2.status = GenerationTaskStatus.reconciliation_needed
             task2.last_error = "Stream ended without terminal usage event; reservation retained"
+            if is_paid_byok_mode:
+                from app.services.billing.byok_usage import safe_record_byok_usage
+
+                await safe_record_byok_usage(
+                    db,
+                    organization_id=chatbot.organization_id,
+                    chatbot_id=chatbot.id,
+                    conversation_id=conversation_id,
+                    request_correlation_id=correlation_key,
+                    provider=resolved_provider_name,
+                    model_name=(final_event.model if final_event else None) or resolved_pricing.model_name,
+                    delivery_mode="streaming",
+                    outcome="partial_stream" if len(chunks) > 0 else "usage_missing_or_malformed",
+                    usage=None,
+                )
             await db.commit()
             yield _error_event(OrchestratorErrorCode.SETTLEMENT_FAILED)
             return
@@ -1064,6 +1116,27 @@ async def stream_assistant_reply(
             client_message_id=correlation_key,
         )
         db.add(assistant_msg)
+        if is_paid_byok_mode:
+            from app.services.billing.byok_usage import safe_record_byok_usage
+
+            _, byok_persist_err = await safe_record_byok_usage(
+                db,
+                organization_id=chatbot.organization_id,
+                chatbot_id=chatbot.id,
+                conversation_id=conversation_id,
+                request_correlation_id=correlation_key,
+                provider=resolved_provider_name,
+                model_name=llm_response.model,
+                delivery_mode="streaming",
+                outcome="completed",
+                usage=usage,
+            )
+            if byok_persist_err is not None:
+                logger.warning(
+                    "BYOK usage persistence failed after completed stream for task %s: %s",
+                    task2.id,
+                    type(byok_persist_err).__name__,
+                )
         task2.status = GenerationTaskStatus.completed
         try:
             await db.commit()

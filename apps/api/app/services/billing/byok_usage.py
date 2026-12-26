@@ -18,11 +18,20 @@ Rules enforced:
 
 from __future__ import annotations
 
+import logging
 import uuid
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = logging.getLogger(__name__)
+
+_PROVIDER_ALIASES: dict[str, str] = {
+    "google": "gemini",
+    "google_gemini": "gemini",
+    "anthropic": "claude",
+}
 
 from app.models.byok_usage_record import (
     BYOK_USAGE_DELIVERY_MODES,
@@ -127,6 +136,7 @@ async def record_byok_usage(
         raise ByokUsageTenantError("Valid UUID organization, chatbot, and conversation IDs are required.")
 
     clean_provider = (provider or "").strip().lower()
+    clean_provider = _PROVIDER_ALIASES.get(clean_provider, clean_provider)
     if clean_provider not in BYOK_USAGE_PROVIDERS:
         raise ByokUsageValidationError(
             f"Unsupported BYOK provider '{clean_provider}'; expected one of {BYOK_USAGE_PROVIDERS}."
@@ -210,3 +220,52 @@ async def record_byok_usage(
         )
     ).scalar_one()
     return row
+
+
+async def safe_record_byok_usage(
+    db: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    chatbot_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    request_correlation_id: str,
+    provider: str,
+    model_name: str,
+    delivery_mode: str,
+    outcome: str,
+    usage: LLMUsage | None = None,
+    provider_error_class: str | None = None,
+    reconciliation_required: bool | None = None,
+) -> tuple[ByokUsageRecord | None, Exception | None]:
+    """Savepoint-isolated wrapper for runtime BYOK persistence.
+
+    Never poisons the caller's outer transaction and never pretends that
+    provider execution did not occur if usage persistence fails.
+    """
+    try:
+        async with db.begin_nested():
+            rec = await record_byok_usage(
+                db,
+                organization_id=organization_id,
+                chatbot_id=chatbot_id,
+                conversation_id=conversation_id,
+                request_correlation_id=request_correlation_id,
+                provider=provider,
+                model_name=model_name,
+                delivery_mode=delivery_mode,
+                outcome=outcome,
+                usage=usage,
+                provider_error_class=provider_error_class,
+                reconciliation_required=reconciliation_required,
+            )
+        return rec, None
+    except Exception as exc:
+        logger.warning(
+            "byok_usage.persist_failed org=%s req=%s delivery=%s outcome=%s error=%s",
+            organization_id,
+            request_correlation_id,
+            delivery_mode,
+            outcome,
+            type(exc).__name__,
+        )
+        return None, exc
