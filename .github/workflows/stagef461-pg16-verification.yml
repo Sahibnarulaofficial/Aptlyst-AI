@@ -74,10 +74,10 @@ jobs:
               engine.dispose()
           PY
 
-      - name: Migrate isolated database to Alembic head (b1c2d3e4f5a0)
+      - name: Migrate isolated database to Alembic head (c2d3e4f5a6b1)
         working-directory: apps/api
         run: |
-          python -m alembic upgrade b1c2d3e4f5a0
+          python -m alembic upgrade c2d3e4f5a6b1
           python -m alembic heads
 
       - name: Run Stage F.4.6.1 streaming PG16 and offline tests
