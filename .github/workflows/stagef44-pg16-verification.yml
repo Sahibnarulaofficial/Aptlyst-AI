@@ -104,7 +104,9 @@ jobs:
             tests/test_postgres_stage_f554b_purchased_credits.py \
             tests/test_postgres_expire_inactive_purchased_rpc.py \
             tests/test_stage_f554c_session_packs.py \
-            tests/test_postgres_stage_f554c_session_packs.py
+            tests/test_postgres_stage_f554c_session_packs.py \
+            tests/test_stage_f554d_trial_lifecycle.py \
+            tests/test_postgres_stage_f554d_trial_lifecycle.py
 
       - name: Upload Stage F.4.4 JUnit artifact
         if: always()
