@@ -17,8 +17,11 @@ Security invariants:
 
 from __future__ import annotations
 
+import json
 import logging
 import re
+from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import Any
 
 import httpx
@@ -29,6 +32,7 @@ from app.services.llm.base import (
     LLMConfigurationError,
     LLMMessage,
     LLMResponse,
+    LLMStreamEvent,
     LLMUsage,
 )
 from app.services.llm.byok_validator import (
@@ -42,6 +46,7 @@ from app.services.llm.http_transport import (
     ProviderErrorCategory,
     ProviderHttpTimeout,
     post_json_with_sanitized_errors,
+    stream_sse_post,
 )
 
 logger = logging.getLogger(__name__)
@@ -153,6 +158,407 @@ class AnthropicProvider(BaseLLMProvider):
             transport=self._transport,
         )
         return self._parse_response(payload, meta.latency_ms, header_request_id=meta.request_id)
+
+    async def stream_reply(
+        self,
+        messages: list[LLMMessage],
+        system_prompt: str | None = None,
+        temperature: float = 0.7,
+        max_tokens: int = 1000,
+        timeout_seconds: float = 10.0,
+    ) -> AsyncIterator[LLMStreamEvent]:
+        request_body = self._build_request_body(messages, system_prompt, temperature, max_tokens)
+        request_body["stream"] = True
+        headers = {
+            "x-api-key": self._api_key,
+            "anthropic-version": ANTHROPIC_VERSION,
+            "content-type": "application/json",
+        }
+        timeout = ProviderHttpTimeout(
+            connect=5.0,
+            read=timeout_seconds,
+            write=10.0,
+            pool=5.0,
+        )
+
+        last_latency_ms = 0
+        request_id: str | None = None
+        returned_model: str | None = None
+        stop_reason: str | None = None
+        input_tokens: int | None = None
+        output_tokens: int | None = None
+        cache_read_tokens = 0
+        c5m_tokens = 0
+        c1h_tokens = 0
+        saw_message_stop = False
+
+        async with aclosing(
+            stream_sse_post(
+                provider_name=self.provider_name,
+                url=ANTHROPIC_MESSAGES_URL,
+                headers=headers,
+                json_body=request_body,
+                timeout=timeout,
+                request_id_headers=ANTHROPIC_REQUEST_ID_HEADERS,
+                rate_limit_is_definite=False,
+                transport=self._transport,
+            )
+        ) as sse_stream:
+            async for event_name, data, meta in sse_stream:
+                last_latency_ms = meta.latency_ms
+                request_id = request_id or meta.request_id
+
+                try:
+                    payload = json.loads(data)
+                except Exception:
+                    raise _malformed_response_error(
+                        "Anthropic stream emitted invalid JSON event; outcome is ambiguous.",
+                        request_id=request_id,
+                        latency_ms=last_latency_ms,
+                    ) from None
+
+                if not isinstance(payload, dict):
+                    raise _malformed_response_error(
+                        "Anthropic stream emitted non-object JSON event; outcome is ambiguous.",
+                        request_id=request_id,
+                        latency_ms=last_latency_ms,
+                    )
+
+                resolved_type = event_name or payload.get("type")
+                if resolved_type == "ping":
+                    continue
+
+                if resolved_type == "error":
+                    raise ClassifiedProviderError(
+                        "Anthropic returned an error event during streaming; outcome is ambiguous.",
+                        category=ProviderErrorCategory.SERVER_ERROR,
+                        status_code=200,
+                        is_definite_rejection=False,
+                        request_id=request_id,
+                        latency_ms=last_latency_ms,
+                    )
+
+                if resolved_type == "message_start":
+                    msg = payload.get("message")
+                    if not isinstance(msg, dict):
+                        raise _malformed_response_error(
+                            "Anthropic stream message_start missing 'message' object; outcome is ambiguous.",
+                            request_id=request_id,
+                            latency_ms=last_latency_ms,
+                        )
+                    raw_id = msg.get("id")
+                    if request_id is None and isinstance(raw_id, str) and raw_id.strip():
+                        request_id = raw_id.strip()
+                    raw_model = msg.get("model")
+                    if isinstance(raw_model, str) and raw_model.strip():
+                        returned_model = raw_model.strip()
+                    raw_usage = msg.get("usage")
+                    if raw_usage is not None:
+                        if not isinstance(raw_usage, dict):
+                            raise _malformed_response_error(
+                                "Anthropic stream message_start.message.usage is not an object; outcome is ambiguous.",
+                                request_id=request_id,
+                                latency_ms=last_latency_ms,
+                            )
+                        input_tokens, out_opt, cache_read_tokens, c5m_tokens, c1h_tokens = (
+                            self._parse_stream_usage_fields(
+                                raw_usage,
+                                require_input=True,
+                                require_output=False,
+                                request_id=request_id,
+                                latency_ms=last_latency_ms,
+                            )
+                        )
+                        if out_opt is not None:
+                            output_tokens = out_opt
+                    continue
+
+                if resolved_type == "content_block_start":
+                    block = payload.get("content_block")
+                    if not isinstance(block, dict) or block.get("type") != "text":
+                        raise _malformed_response_error(
+                            "Anthropic stream contains an unsupported content block type; outcome is ambiguous.",
+                            request_id=request_id,
+                            latency_ms=last_latency_ms,
+                        )
+                    initial_text = block.get("text")
+                    if initial_text is not None:
+                        if not isinstance(initial_text, str):
+                            raise _malformed_response_error(
+                                "Anthropic stream content_block.text is not a string; outcome is ambiguous.",
+                                request_id=request_id,
+                                latency_ms=last_latency_ms,
+                            )
+                        if initial_text:
+                            yield LLMStreamEvent(
+                                type="text_delta",
+                                text=initial_text,
+                                model=returned_model,
+                                request_id=request_id,
+                            )
+                    continue
+
+                if resolved_type == "content_block_delta":
+                    delta = payload.get("delta")
+                    if not isinstance(delta, dict) or delta.get("type") != "text_delta":
+                        raise _malformed_response_error(
+                            "Anthropic stream contains an unsupported delta type; outcome is ambiguous.",
+                            request_id=request_id,
+                            latency_ms=last_latency_ms,
+                        )
+                    text_piece = delta.get("text")
+                    if not isinstance(text_piece, str):
+                        raise _malformed_response_error(
+                            "Anthropic stream text_delta missing valid string 'text'; outcome is ambiguous.",
+                            request_id=request_id,
+                            latency_ms=last_latency_ms,
+                        )
+                    if text_piece:
+                        yield LLMStreamEvent(
+                            type="text_delta",
+                            text=text_piece,
+                            model=returned_model,
+                            request_id=request_id,
+                        )
+                    continue
+
+                if resolved_type == "content_block_stop":
+                    continue
+
+                if resolved_type == "message_delta":
+                    delta = payload.get("delta")
+                    if isinstance(delta, dict):
+                        raw_stop = delta.get("stop_reason")
+                        if raw_stop is not None:
+                            if not isinstance(raw_stop, str) or not raw_stop.strip():
+                                raise _malformed_response_error(
+                                    "Anthropic stream stop_reason is invalid; outcome is ambiguous.",
+                                    request_id=request_id,
+                                    latency_ms=last_latency_ms,
+                                )
+                            stop_reason = raw_stop.strip()
+                            if stop_reason.lower() == "refusal":
+                                raise ClassifiedProviderError(
+                                    "Anthropic refused to complete the request; outcome is ambiguous.",
+                                    category=ProviderErrorCategory.INVALID_REQUEST,
+                                    status_code=200,
+                                    is_definite_rejection=False,
+                                    request_id=request_id,
+                                    latency_ms=last_latency_ms,
+                                )
+                    raw_usage = payload.get("usage")
+                    if raw_usage is not None:
+                        if not isinstance(raw_usage, dict):
+                            raise _malformed_response_error(
+                                "Anthropic stream message_delta.usage is not an object; outcome is ambiguous.",
+                                request_id=request_id,
+                                latency_ms=last_latency_ms,
+                            )
+                        if "output_tokens" in raw_usage:
+                            output_tokens = _require_non_negative_int(
+                                raw_usage.get("output_tokens"),
+                                "usage.output_tokens",
+                                request_id=request_id,
+                                latency_ms=last_latency_ms,
+                            )
+                        if (
+                            "input_tokens" in raw_usage
+                            or "cache_read_input_tokens" in raw_usage
+                            or "cache_creation_input_tokens" in raw_usage
+                            or "cache_creation" in raw_usage
+                        ):
+                            in_opt, out_opt, cr, c5, c1 = self._parse_stream_usage_fields(
+                                raw_usage,
+                                require_input=False,
+                                require_output=False,
+                                request_id=request_id,
+                                latency_ms=last_latency_ms,
+                            )
+                            if in_opt is not None:
+                                input_tokens = in_opt
+                            if out_opt is not None:
+                                output_tokens = out_opt
+                            if "cache_read_input_tokens" in raw_usage:
+                                cache_read_tokens = cr
+                            if "cache_creation_input_tokens" in raw_usage or "cache_creation" in raw_usage:
+                                c5m_tokens = c5
+                                c1h_tokens = c1
+                    continue
+
+                if resolved_type == "message_stop":
+                    saw_message_stop = True
+                    break
+
+        if not saw_message_stop:
+            raise _malformed_response_error(
+                "Anthropic stream ended before 'message_stop'; outcome is ambiguous.",
+                request_id=request_id,
+                latency_ms=last_latency_ms,
+            )
+
+        usage: LLMUsage | None = None
+        if input_tokens is not None and output_tokens is not None:
+            prompt_tokens = input_tokens + cache_read_tokens + c5m_tokens + c1h_tokens
+            usage = LLMUsage(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=output_tokens,
+                total_tokens=prompt_tokens + output_tokens,
+                cached_prompt_tokens=cache_read_tokens,
+                cache_creation_5m_prompt_tokens=c5m_tokens,
+                cache_creation_1h_prompt_tokens=c1h_tokens,
+            )
+
+        yield LLMStreamEvent(
+            type="done",
+            model=returned_model,
+            usage=usage,
+            finish_reason=stop_reason,
+            latency_ms=last_latency_ms,
+            request_id=request_id,
+        )
+
+    def _parse_stream_usage_fields(
+        self,
+        raw_usage: dict[str, Any],
+        *,
+        require_input: bool,
+        require_output: bool,
+        request_id: str | None = None,
+        latency_ms: int = 0,
+    ) -> tuple[int | None, int | None, int, int, int]:
+        input_tokens: int | None = None
+        if "input_tokens" in raw_usage:
+            input_tokens = _require_non_negative_int(
+                raw_usage.get("input_tokens"),
+                "usage.input_tokens",
+                request_id=request_id,
+                latency_ms=latency_ms,
+            )
+        elif require_input:
+            raise _malformed_response_error(
+                "Anthropic usage missing 'input_tokens'; outcome is ambiguous.",
+                request_id=request_id,
+                latency_ms=latency_ms,
+            )
+
+        output_tokens: int | None = None
+        if "output_tokens" in raw_usage:
+            output_tokens = _require_non_negative_int(
+                raw_usage.get("output_tokens"),
+                "usage.output_tokens",
+                request_id=request_id,
+                latency_ms=latency_ms,
+            )
+        elif require_output:
+            raise _malformed_response_error(
+                "Anthropic usage missing 'output_tokens'; outcome is ambiguous.",
+                request_id=request_id,
+                latency_ms=latency_ms,
+            )
+
+        raw_cache_read = raw_usage.get("cache_read_input_tokens")
+        cache_read_tokens = (
+            0
+            if raw_cache_read is None
+            else _require_non_negative_int(
+                raw_cache_read,
+                "usage.cache_read_input_tokens",
+                request_id=request_id,
+                latency_ms=latency_ms,
+            )
+        )
+
+        raw_cache_creation_agg = raw_usage.get("cache_creation_input_tokens")
+        cache_creation_total = (
+            0
+            if raw_cache_creation_agg is None
+            else _require_non_negative_int(
+                raw_cache_creation_agg,
+                "usage.cache_creation_input_tokens",
+                request_id=request_id,
+                latency_ms=latency_ms,
+            )
+        )
+
+        cache_creation_obj = raw_usage.get("cache_creation")
+        if cache_creation_total > 0:
+            if not isinstance(cache_creation_obj, dict):
+                raise _malformed_response_error(
+                    "Anthropic usage.cache_creation breakdown is required when cache_creation_input_tokens > 0; outcome is ambiguous.",
+                    request_id=request_id,
+                    latency_ms=latency_ms,
+                )
+            if "ephemeral_5m_input_tokens" not in cache_creation_obj:
+                raise _malformed_response_error(
+                    "Anthropic usage.cache_creation missing 'ephemeral_5m_input_tokens'; outcome is ambiguous.",
+                    request_id=request_id,
+                    latency_ms=latency_ms,
+                )
+            if "ephemeral_1h_input_tokens" not in cache_creation_obj:
+                raise _malformed_response_error(
+                    "Anthropic usage.cache_creation missing 'ephemeral_1h_input_tokens'; outcome is ambiguous.",
+                    request_id=request_id,
+                    latency_ms=latency_ms,
+                )
+            c5m_tokens = _require_non_negative_int(
+                cache_creation_obj.get("ephemeral_5m_input_tokens"),
+                "usage.cache_creation.ephemeral_5m_input_tokens",
+                request_id=request_id,
+                latency_ms=latency_ms,
+            )
+            c1h_tokens = _require_non_negative_int(
+                cache_creation_obj.get("ephemeral_1h_input_tokens"),
+                "usage.cache_creation.ephemeral_1h_input_tokens",
+                request_id=request_id,
+                latency_ms=latency_ms,
+            )
+            if c5m_tokens + c1h_tokens != cache_creation_total:
+                raise _malformed_response_error(
+                    "Anthropic cache_creation TTL breakdown sum does not equal cache_creation_input_tokens; outcome is ambiguous.",
+                    request_id=request_id,
+                    latency_ms=latency_ms,
+                )
+        else:
+            if cache_creation_obj is None:
+                c5m_tokens = 0
+                c1h_tokens = 0
+            elif not isinstance(cache_creation_obj, dict):
+                raise _malformed_response_error(
+                    "Anthropic usage.cache_creation is not an object; outcome is ambiguous.",
+                    request_id=request_id,
+                    latency_ms=latency_ms,
+                )
+            else:
+                raw_5m = cache_creation_obj.get("ephemeral_5m_input_tokens")
+                raw_1h = cache_creation_obj.get("ephemeral_1h_input_tokens")
+                c5m_tokens = (
+                    0
+                    if raw_5m is None
+                    else _require_non_negative_int(
+                        raw_5m,
+                        "usage.cache_creation.ephemeral_5m_input_tokens",
+                        request_id=request_id,
+                        latency_ms=latency_ms,
+                    )
+                )
+                c1h_tokens = (
+                    0
+                    if raw_1h is None
+                    else _require_non_negative_int(
+                        raw_1h,
+                        "usage.cache_creation.ephemeral_1h_input_tokens",
+                        request_id=request_id,
+                        latency_ms=latency_ms,
+                    )
+                )
+                if c5m_tokens + c1h_tokens != 0:
+                    raise _malformed_response_error(
+                        "Anthropic cache_creation TTL breakdown is non-zero while cache_creation_input_tokens is 0; outcome is ambiguous.",
+                        request_id=request_id,
+                        latency_ms=latency_ms,
+                    )
+
+        return input_tokens, output_tokens, cache_read_tokens, c5m_tokens, c1h_tokens
 
     def _build_request_body(
         self,

@@ -5,6 +5,7 @@ run in production environments.
 """
 
 import asyncio
+from collections.abc import AsyncIterator
 from typing import Any
 
 from app.config import settings
@@ -14,6 +15,7 @@ from app.services.llm.base import (
     LLMMessage,
     LLMProviderError,
     LLMResponse,
+    LLMStreamEvent,
     LLMTimeoutError,
     LLMUsage,
 )
@@ -39,6 +41,8 @@ class MockLLMProvider(BaseLLMProvider):
         force_error: str | None = None,
         force_error_is_definite: bool = True,
         simulated_delay: float = 0.0,
+        stream_chunk_size: int = 16,
+        force_stream_error_after_chunks: int | None = None,
         allow_in_production: bool = False,
     ):
         is_prod = settings.environment.strip().lower() in ("production", "prod")
@@ -54,6 +58,8 @@ class MockLLMProvider(BaseLLMProvider):
         self.force_error = force_error
         self.force_error_is_definite = force_error_is_definite
         self.simulated_delay = simulated_delay
+        self.stream_chunk_size = max(1, stream_chunk_size)
+        self.force_stream_error_after_chunks = force_stream_error_after_chunks
         self.call_count = 0
         self.last_prompt_messages: list[LLMMessage] = []
         self.last_system_prompt: str | None = None
@@ -122,4 +128,45 @@ class MockLLMProvider(BaseLLMProvider):
                 total_tokens=prompt_tokens + completion_tokens,
             ),
             finish_reason="stop",
+        )
+
+    async def stream_reply(
+        self,
+        messages: list[LLMMessage],
+        system_prompt: str | None = None,
+        temperature: float = 0.7,
+        max_tokens: int = 1000,
+        timeout_seconds: float = 10.0,
+    ) -> AsyncIterator[LLMStreamEvent]:
+        response = await self.generate_reply(
+            messages=messages,
+            system_prompt=system_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout_seconds=timeout_seconds,
+        )
+        content = response.content
+        chunk_size = self.stream_chunk_size
+        chunks = [content[i : i + chunk_size] for i in range(0, len(content), chunk_size)]
+
+        for idx, piece in enumerate(chunks):
+            if (
+                self.force_stream_error_after_chunks is not None
+                and idx >= self.force_stream_error_after_chunks
+            ):
+                raise LLMProviderError(
+                    "Mock mid-stream failure",
+                    is_definite_rejection=False,
+                )
+            yield LLMStreamEvent(
+                type="text_delta",
+                text=piece,
+                model=response.model,
+            )
+
+        yield LLMStreamEvent(
+            type="done",
+            model=response.model,
+            usage=response.usage,
+            finish_reason=response.finish_reason,
         )

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import enum
 import time
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
@@ -307,3 +308,138 @@ async def post_json_with_sanitized_errors(
         request_id=request_id,
         latency_ms=latency_ms,
     )
+
+
+async def iter_sse_events(lines: AsyncIterator[str]) -> AsyncIterator[tuple[str | None, str]]:
+    """Parse Server-Sent Events lines into ``(event_name, data)`` tuples.
+
+    Ignores comment lines (starting with ``:``) and dispatches on blank lines.
+    Flushes any buffered ``data:`` payload if the stream ends without a trailing blank line.
+    """
+    event_name: str | None = None
+    data_lines: list[str] = []
+
+    async for raw_line in lines:
+        line = raw_line.rstrip("\r")
+        if line == "":
+            if data_lines:
+                yield event_name, "\n".join(data_lines)
+                event_name = None
+                data_lines = []
+            else:
+                event_name = None
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("event:"):
+            event_name = line[6:].strip() or None
+            continue
+        if line.startswith("data:"):
+            value = line[5:]
+            if value.startswith(" "):
+                value = value[1:]
+            data_lines.append(value)
+
+    if data_lines:
+        yield event_name, "\n".join(data_lines)
+
+
+async def stream_sse_post(
+    *,
+    provider_name: str,
+    url: str,
+    headers: Mapping[str, str],
+    json_body: dict[str, Any],
+    timeout: ProviderHttpTimeout | None = None,
+    request_id_headers: Sequence[str] = (),
+    definite_rejection_statuses: frozenset[int] = DEFAULT_DEFINITE_REJECTION_STATUSES,
+    rate_limit_is_definite: bool = False,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> AsyncIterator[tuple[str | None, str, ProviderHttpMetadata]]:
+    """Execute a single async streaming JSON POST and yield SSE ``(event, data, meta)`` tuples.
+
+    - Guarantees the HTTP response stream and client close on completion, error,
+      early consumer exit, or ``asyncio.CancelledError``.
+    - Never logs headers, request bodies, or raw upstream response bodies.
+    - Severs httpx exception chains (``from None``) so credentials cannot leak.
+    - Zero automatic retries.
+    """
+    safe_provider = (provider_name or "provider").strip().lower()
+    effective_timeout = timeout or ProviderHttpTimeout()
+    start_time = time.monotonic()
+
+    try:
+        async with httpx.AsyncClient(
+            transport=transport,
+            timeout=effective_timeout.to_httpx_timeout(),
+        ) as client:
+            async with client.stream(
+                "POST",
+                url,
+                headers=dict(headers),
+                json=json_body,
+            ) as response:
+                latency_ms = int((time.monotonic() - start_time) * 1000)
+                request_id = extract_request_id(response.headers, request_id_headers)
+                status_code = response.status_code
+
+                if status_code != 200:
+                    raise classify_http_error(
+                        safe_provider,
+                        status_code,
+                        request_id=request_id,
+                        latency_ms=latency_ms,
+                        definite_rejection_statuses=definite_rejection_statuses,
+                        rate_limit_is_definite=rate_limit_is_definite,
+                    )
+
+                async for event_name, data in iter_sse_events(response.aiter_lines()):
+                    yield event_name, data, ProviderHttpMetadata(
+                        status_code=200,
+                        request_id=request_id,
+                        latency_ms=int((time.monotonic() - start_time) * 1000),
+                    )
+    except ClassifiedProviderError:
+        raise
+    except LLMTimeoutError:
+        raise
+    except httpx.ConnectTimeout:
+        latency_ms = int((time.monotonic() - start_time) * 1000)
+        raise ClassifiedProviderError(
+            f"Connection to {safe_provider} timed out before dispatch.",
+            category=ProviderErrorCategory.CONNECT_FAILURE,
+            is_definite_rejection=True,
+            latency_ms=latency_ms,
+        ) from None
+    except httpx.ConnectError:
+        latency_ms = int((time.monotonic() - start_time) * 1000)
+        raise ClassifiedProviderError(
+            f"Failed to establish a connection to {safe_provider}.",
+            category=ProviderErrorCategory.CONNECT_FAILURE,
+            is_definite_rejection=True,
+            latency_ms=latency_ms,
+        ) from None
+    except httpx.ReadTimeout:
+        raise LLMTimeoutError(
+            f"{safe_provider} read timeout: the provider may have started processing the request."
+        ) from None
+    except httpx.WriteTimeout:
+        raise LLMTimeoutError(
+            f"{safe_provider} write timeout: unable to confirm whether the request was received."
+        ) from None
+    except httpx.PoolTimeout:
+        raise LLMTimeoutError(
+            f"{safe_provider} connection pool timeout: dispatch status uncertain."
+        ) from None
+    except httpx.TimeoutException as exc:
+        raise LLMTimeoutError(
+            f"{safe_provider} request timed out ({type(exc).__name__})."
+        ) from None
+    except httpx.HTTPError as exc:
+        latency_ms = int((time.monotonic() - start_time) * 1000)
+        raise ClassifiedProviderError(
+            f"{safe_provider} transport error ({type(exc).__name__}); outcome is ambiguous.",
+            category=ProviderErrorCategory.TRANSPORT_ERROR,
+            is_definite_rejection=False,
+            latency_ms=latency_ms,
+        ) from None
