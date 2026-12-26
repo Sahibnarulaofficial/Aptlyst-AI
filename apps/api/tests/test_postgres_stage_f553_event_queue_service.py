@@ -152,5 +152,50 @@ async def test_pg16_event_registration_conflict_concurrent_claim_reclaim_and_dea
             )
         assert dl.status == "dead_letter"
         assert dl.applied is False
+
+        # 6. Expired but NOT-yet-reclaimed lease cannot finalize (uses DB clock_timestamp(), ignores skewed worker clock)
+        exp_ev = InternalBillingEvent(
+            event_id=uuid.uuid4(),
+            event_type=InternalBillingEventType.SUBSCRIPTION_ACTIVATED,
+            organization_id=org_id,
+            subscription_id=sub_id,
+            billing_period_id=bp_id,
+            plan_tier="starter",
+            environment="test",
+            effective_at=now,
+            idempotency_key=f"f553-exp-{uuid.uuid4().hex[:8]}",
+            source_reference="src-exp",
+            actor_user_id=uuid.uuid4(),
+        )
+        async with factory() as s:
+            await register_internal_billing_event(s, event=exp_ev, source="razorpay", now=now)
+        async with factory() as s:
+            exp_claim = await claim_next_billing_event(
+                s, lease_duration_seconds=60, organization_id=org_id, now=now
+            )
+        assert exp_claim is not None
+        # Backdate lease_expires_at in DB to 5s before DB clock_timestamp() WITHOUT reclaiming
+        async with factory() as s:
+            await s.execute(
+                text(
+                    "UPDATE internal_billing_events "
+                    "SET lease_expires_at = clock_timestamp() - interval '5 seconds' "
+                    "WHERE id = :id"
+                ),
+                {"id": exp_claim.event_id},
+            )
+            await s.commit()
+        async with factory() as s:
+            # Even with matching lease_token and skewed worker `now` 1 hour in the past, DB clock fences it!
+            exp_fin = await finalize_billing_event(
+                s,
+                event_id=exp_claim.event_id,
+                lease_token=exp_claim.lease_token,
+                outcome="applied",
+                now=now - timedelta(hours=1),
+            )
+        assert exp_fin.applied is False
+        assert exp_fin.reason == "stale_lease_fenced"
+        assert exp_fin.status == "processing"
     finally:
         await engine.dispose()

@@ -19,7 +19,7 @@ import random
 from typing import Callable, Literal
 import uuid
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -380,18 +380,24 @@ async def finalize_billing_event(
     max_retry_seconds: float = DEFAULT_MAX_RETRY_SECONDS,
     now: datetime | None = None,
 ) -> FinalizationResult:
-    """Finalize a claimed event strictly fenced by its `lease_token`."""
+    """Finalize a claimed event strictly fenced by status, `lease_token`, and DB clock expiry."""
     current_time = _ensure_utc(now)
-    row = (
+    pair = (
         await db.execute(
-            select(InternalBillingEventRecord)
+            select(InternalBillingEventRecord, func.clock_timestamp())
             .where(InternalBillingEventRecord.id == event_id)
             .with_for_update()
         )
-    ).scalar_one_or_none()
-    if row is None:
+    ).one_or_none()
+    if pair is None:
         return FinalizationResult(applied=False, status="not_found", event_id=event_id, reason="event_not_found")
-    if row.status != "processing" or row.lease_token != lease_token:
+    row, db_now = pair
+    if (
+        row.status != "processing"
+        or row.lease_token != lease_token
+        or row.lease_expires_at is None
+        or _ensure_utc(row.lease_expires_at) <= _ensure_utc(db_now)
+    ):
         cur_status = row.status
         await db.rollback()
         return FinalizationResult(
