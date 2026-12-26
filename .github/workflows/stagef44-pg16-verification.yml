@@ -95,7 +95,9 @@ jobs:
             tests/test_stage_f54_billing_events_models.py \
             tests/test_postgres_stage_f54_billing_events.py \
             tests/test_stage_f552_billing_queue_models.py \
-            tests/test_postgres_stage_f552_billing_queue.py
+            tests/test_postgres_stage_f552_billing_queue.py \
+            tests/test_stage_f553_event_queue_service.py \
+            tests/test_postgres_stage_f553_event_queue_service.py
 
       - name: Upload Stage F.4.4 JUnit artifact
         if: always()
