@@ -62,6 +62,7 @@ from app.services.billing.plan_changes import (
     schedule_period_end_downgrade,
 )
 from app.services.billing.refunds_and_disputes import (
+    VerifiedSupportApproverContext,
     apply_approved_session_pack_refund,
     apply_approved_subscription_refund,
     create_support_refund_approval,
@@ -408,6 +409,7 @@ async def test_pg16_f63_reversals_sessions_plans_refunds_and_disputes() -> None:
             assert eff == "starter"
 
         # 4. Support-approved session-pack refund & subscription refund + dispute open/won/lost
+        approver = VerifiedSupportApproverContext(user_id=actor_id, role="support_admin")
         async with factory() as s:
             ap_pack = await create_support_refund_approval(
                 s,
@@ -417,7 +419,7 @@ async def test_pg16_f63_reversals_sessions_plans_refunds_and_disputes() -> None:
                 requested_amount=1,
                 approved_amount=1,
                 reason="unused_pack_request",
-                approved_by_user_id=actor_id,
+                approver=approver,
                 idempotency_key=f"ap_pack_{tag}",
             )
             pk_ref = await apply_approved_session_pack_refund(
@@ -429,6 +431,16 @@ async def test_pg16_f63_reversals_sessions_plans_refunds_and_disputes() -> None:
             )
             assert pk_ref.pack_status == "voided"
             assert pk_ref.remaining_sessions == 0
+
+            # Duplicate replay of applied approval is a safe no-op
+            pk_ref_replay = await apply_approved_session_pack_refund(
+                s,
+                organization_id=org_id,
+                pack_id=pack_id,
+                approval_id=ap_pack.id,
+                requested_sessions=1,
+            )
+            assert pk_ref_replay.already_applied is True
 
             disp = await open_payment_dispute(
                 s,
@@ -457,7 +469,7 @@ async def test_pg16_f63_reversals_sessions_plans_refunds_and_disputes() -> None:
                 requested_amount=1000,
                 approved_amount=1000,
                 reason="support_approved_full_refund",
-                approved_by_user_id=actor_id,
+                approver=approver,
                 idempotency_key=f"ap_sub_{tag}",
             )
             sub_ref = await apply_approved_subscription_refund(

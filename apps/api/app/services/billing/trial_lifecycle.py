@@ -112,6 +112,8 @@ def _is_paid_subscription_eligible(sub: Subscription, current_time: datetime) ->
     tier = (sub.plan_tier or "").strip().lower()
     if not tier or tier == TRIAL_PLAN_TIER:
         return False
+    if getattr(sub, "dispute_frozen", False) is True:
+        return False
     if sub.status == SubscriptionStatus.active:
         return sub.current_period_end is not None and current_time < _ensure_utc(sub.current_period_end)
     if sub.status == SubscriptionStatus.past_due:
@@ -410,6 +412,18 @@ async def resolve_dashboard_access(
             .order_by(Subscription.created_at.desc())
         )
     ).scalars().all()
+
+    # 0. Payment dispute freeze restricts mutations while keeping dashboard readable
+    if any(getattr(s, "dispute_frozen", False) is True for s in subs):
+        return DashboardAccessDecision(
+            organization_id=organization_id,
+            can_read=True,
+            can_mutate=False,
+            is_read_only=True,
+            is_trial=False,
+            is_paid=True,
+            reason="payment_dispute_open",
+        )
 
     # 1. Paid subscription precedence
     if any(_is_paid_subscription_eligible(s, current_time) for s in subs):

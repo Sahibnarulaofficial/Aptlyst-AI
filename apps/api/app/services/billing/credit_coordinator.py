@@ -265,8 +265,13 @@ class CreditCoordinator:
         model_name: str,
         schedule: CreditRateSchedule,
         reservation_micro_credits: int,
+        dispute_frozen: bool = False,
     ) -> CreditReservationHandle:
         """Discover eligible accounts and reserve micro-credits (`included` -> `purchased`)."""
+        if dispute_frozen is True:
+            raise CreditCoordinatorError(
+                "Credit reservations are frozen while a payment dispute is unresolved."
+            )
         if not isinstance(tenant, VerifiedTenantContext):
             raise CreditCoordinatorError("VerifiedTenantContext is required.")
         if not isinstance(billing_period_id, uuid.UUID):

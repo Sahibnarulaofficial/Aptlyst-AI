@@ -35,9 +35,13 @@ from app.services.billing.plan_changes import (
     compute_upgrade_credit_difference_micros,
 )
 from app.services.billing.refunds_and_disputes import (
+    RefundAuthorizationError,
     RefundEligibilityError,
     RefundNotApprovedError,
+    VerifiedSupportApproverContext,
+    apply_approved_purchased_credit_refund,
     apply_approved_subscription_refund,
+    create_support_refund_approval,
     evaluate_purchased_credit_refund_eligibility,
 )
 from app.services.billing.session_accounting import release_session_on_pre_dispatch_failure
@@ -212,11 +216,100 @@ def test_purchased_credit_refund_eligibility_rules() -> None:
     assert elig.non_refundable_consumed_micro_credits == 200
     assert elig.non_refundable_expired_micro_credits == 50
 
-    closed_elig = evaluate_purchased_credit_refund_eligibility(acct.model_copy(update={"status": "closed"}))
-    assert closed_elig.eligible_micro_credits == 0
+    # Closed account WITH genuinely unused/unexpired balance reports eligible WITHOUT reopening
+    closed_unexpired = evaluate_purchased_credit_refund_eligibility(
+        acct.model_copy(update={"status": "closed"})
+    )
+    assert closed_unexpired.eligible_micro_credits == 600
+    assert closed_unexpired.requires_reconciliation_without_reopen is True
+
+    # Closed account where remaining balance was expired under 10-day policy -> 0 eligible
+    closed_expired = evaluate_purchased_credit_refund_eligibility(
+        acct.model_copy(
+            update={
+                "status": "closed",
+                "granted_credits": 1000,
+                "consumed_credits": 200,
+                "reserved_credits": 0,
+                "expired_credits": 800,
+            }
+        )
+    )
+    assert closed_expired.eligible_micro_credits == 0
+    assert closed_expired.requires_reconciliation_without_reopen is False
 
     with pytest.raises(RefundEligibilityError):
         evaluate_purchased_credit_refund_eligibility(acct.model_copy(update={"pool_type": "included"}))
+
+
+@pytest.mark.asyncio
+async def test_support_approver_authorization_and_recovery_semantics() -> None:
+    # Ordinary org member role or raw UUID rejected
+    with pytest.raises(RefundAuthorizationError):
+        VerifiedSupportApproverContext(user_id=uuid.uuid4(), role="member")  # type: ignore[arg-type]
+
+    with pytest.raises(RefundAuthorizationError):
+        await create_support_refund_approval(
+            AsyncMock(),
+            organization_id=uuid.uuid4(),
+            refund_scope="purchased_credits",
+            target_id=uuid.uuid4(),
+            requested_amount=100,
+            approved_amount=100,
+            reason="genuine_reason",
+            approver=uuid.uuid4(),  # type: ignore[arg-type]
+            idempotency_key="ap_bad",
+        )
+
+    # Failed ledger RPC leaves approval in 'approved' state (never prematurely marked 'applied')
+    org_id = uuid.uuid4()
+    acct_id = uuid.uuid4()
+    ap_id = uuid.uuid4()
+    now = datetime.now(timezone.utc)
+    approval = SimpleNamespace(
+        id=ap_id,
+        organization_id=org_id,
+        refund_scope="purchased_credits",
+        target_id=acct_id,
+        requested_amount=500,
+        approved_amount=500,
+        reason="support_verified",
+        status="approved",
+    )
+    acct = CreditAccountRecord(
+        id=acct_id,
+        organization_id=org_id,
+        billing_period_id=uuid.uuid4(),
+        pool_type="purchased",
+        status="active",
+        granted_credits=1000,
+        consumed_credits=0,
+        reserved_credits=0,
+        expired_credits=0,
+        absorbed_overrun_credits=0,
+        created_at=now,
+        updated_at=now,
+    )
+    db = AsyncMock()
+    db.execute = AsyncMock(return_value=_scalar_result(approval))
+    failing_client = AsyncMock()
+    failing_client.apply_credit_reversal = AsyncMock(side_effect=RuntimeError("rpc_timeout"))
+
+    with pytest.raises(RuntimeError, match="rpc_timeout"):
+        await apply_approved_purchased_credit_refund(
+            db,
+            tenant=VerifiedTenantContext(organization_id=org_id, source="system_billing"),
+            credit_client=failing_client,
+            credit_account_id=acct_id,
+            billing_period_id=acct.billing_period_id,
+            original_entry_id=uuid.uuid4(),
+            approval_id=ap_id,
+            requested_refund_micros=500,
+            idempotency_key="rev_retry_1",
+            actor_user_id=uuid.uuid4(),
+            account_snapshot=acct,
+        )
+    assert approval.status == "approved"
 
 
 @pytest.mark.asyncio
@@ -257,3 +350,32 @@ async def test_dispute_frozen_subscription_blocks_session_usability() -> None:
         now=now,
     )
     assert bal.usable_now is False
+
+
+@pytest.mark.asyncio
+async def test_credit_coordinator_blocks_dispute_frozen_reservation() -> None:
+    from app.services.billing.credit_conversion import CreditRateSchedule
+    from app.services.billing.credit_coordinator import CreditCoordinator, CreditCoordinatorError
+
+    coord = CreditCoordinator(client=AsyncMock())
+    sched = CreditRateSchedule(
+        model_name="gemini-2.5-flash",
+        pricing_version="v1",
+        conversion_version="v1",
+        input_rate_micros_per_million=300_000,
+        cached_input_rate_micros_per_million=75_000,
+        output_rate_micros_per_million=2_500_000,
+        is_active=True,
+    )
+    with pytest.raises(CreditCoordinatorError, match="dispute"):
+        await coord.reserve_for_turn(
+            tenant=VerifiedTenantContext(organization_id=uuid.uuid4(), source="system_billing"),
+            billing_period_id=uuid.uuid4(),
+            generation_task_id=uuid.uuid4(),
+            attempt_number=1,
+            provider="gemini",
+            model_name="gemini-2.5-flash",
+            schedule=sched,
+            reservation_micro_credits=1000,
+            dispute_frozen=True,
+        )

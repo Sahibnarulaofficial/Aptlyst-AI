@@ -43,6 +43,7 @@ from app.services.billing.session_accounting import (
     SessionSubscriptionIneligibleError,
     SessionTenantError,
     record_visitor_message_session,
+    release_session_on_pre_dispatch_failure,
 )
 from app.services.llm import (
     OrchestrationResult,
@@ -129,11 +130,23 @@ def _map_orchestrator_error_to_public_message(result: OrchestrationResult) -> st
     return "The AI assistant is temporarily unavailable. Your message was saved."
 
 
+_DEFINITE_PRE_DISPATCH_ERROR_CODES: frozenset[OrchestratorErrorCode] = frozenset(
+    {
+        OrchestratorErrorCode.PROVIDER_ENTITLEMENT_BLOCKED,
+        OrchestratorErrorCode.BYOK_NOT_CONFIGURED,
+        OrchestratorErrorCode.TRIAL_EXPIRED,
+        OrchestratorErrorCode.TRIAL_CREDITS_EXHAUSTED,
+        OrchestratorErrorCode.QUOTA_EXHAUSTED,
+    }
+)
+
+
 async def _execute_orchestrated_generation(
     db: AsyncSession,
     chatbot: Chatbot,
     conversation_id: uuid.UUID,
     visitor_message: Message,
+    consumed_session_id: uuid.UUID | None = None,
 ) -> VisitorMessageResponse:
     """Coordinate generation turn using the durable billing-aware orchestrator.
 
@@ -143,8 +156,24 @@ async def _execute_orchestrated_generation(
     - If generation fails (quota, timeout, provider error, settlement) -> generation_status='failed',
       assistant_reply=None, assistant_message=None, generation_error mapped to safe public text.
       The visitor message remains persisted and intact.
+    - Stage F.6.3.1: releases a newly consumed session ONLY on definite pre-dispatch rejection.
     """
     if settings.llm_provider.strip().lower() == "disabled":
+        if consumed_session_id is not None:
+            try:
+                await release_session_on_pre_dispatch_failure(
+                    db=db,
+                    session_id=consumed_session_id,
+                    expected_tenant_org_id=chatbot.organization_id,
+                    release_idempotency_key=f"release:{visitor_message.id}",
+                    processing_started=False,
+                    definite_pre_dispatch_rejection=True,
+                    provider_mode="disabled",
+                    reason="provider_disabled_pre_dispatch",
+                )
+                await db.commit()
+            except Exception:
+                await db.rollback()
         return VisitorMessageResponse(
             message=MessageOut.model_validate(visitor_message),
             assistant_reply=None,
@@ -201,7 +230,25 @@ async def _execute_orchestrated_generation(
             generation_error=None,
         )
 
-    # Generation failed or quarantined
+    # Generation failed or quarantined — release newly consumed session ONLY on definite pre-dispatch rejection
+    if (
+        consumed_session_id is not None
+        and orch_result.error_code in _DEFINITE_PRE_DISPATCH_ERROR_CODES
+    ):
+        try:
+            await release_session_on_pre_dispatch_failure(
+                db=db,
+                session_id=consumed_session_id,
+                expected_tenant_org_id=chatbot.organization_id,
+                release_idempotency_key=f"release:{visitor_message.id}",
+                processing_started=False,
+                definite_pre_dispatch_rejection=True,
+                provider_mode=settings.llm_provider.strip().lower(),
+                reason=orch_result.error_code.value,
+            )
+            await db.commit()
+        except Exception:
+            await db.rollback()
     public_error = _map_orchestrator_error_to_public_message(orch_result)
     return VisitorMessageResponse(
         message=MessageOut.model_validate(visitor_message),
@@ -503,10 +550,11 @@ async def create_visitor_message(
 
     # Optional session-accounting gate (Stage F.4.5.1, disabled by default until quotas are approved).
     # Widget opening (`create_visitor_conversation`) NEVER invokes session accounting.
+    consumed_session_id: uuid.UUID | None = None
     if getattr(settings, "session_accounting_enabled", False) is True:
         session_idem_key = f"session:{msg.id}"
         try:
-            await record_visitor_message_session(
+            session_result = await record_visitor_message_session(
                 db=db,
                 conversation_id=conversation_id,
                 chatbot_id=bot.id,
@@ -514,6 +562,8 @@ async def create_visitor_message(
                 idempotency_key=session_idem_key,
             )
             await db.commit()
+            if session_result is not None and session_result.session_consumed:
+                consumed_session_id = session_result.session.id
         except SessionTenantError:
             await db.rollback()
             raise HTTPException(
@@ -547,6 +597,7 @@ async def create_visitor_message(
         chatbot=bot,
         conversation_id=conversation_id,
         visitor_message=msg,
+        consumed_session_id=consumed_session_id,
     )
 
 

@@ -1,23 +1,32 @@
-"""Payment-independent refunds, support-approval provenance, and disputes (Stage F.6.3).
+"""Payment-independent refunds, support-approval provenance, and disputes (Stage F.6.3 / F.6.3.1).
 
-Approved commercial policies enforced:
+Approved commercial policies & hardening enforced:
 - Refunds are NEVER automatic or unconditional: every refund requires an explicit
-  support-approved `BillingRefundApproval` record with a genuine non-empty reason
-  and approver user ID.
-- Subscription full refund: immediately revokes paid access (dashboard becomes
-  read-only, data & audit history preserved). Partial refund does NOT auto-cancel.
-- Purchased Aptlyst Credit refunds: unused unreserved credits only. Consumed,
-  expired, and unresolved reserved credits are non-refundable. Inactive/closed
-  accounts are NEVER reopened; shortfalls are durably recorded for reconciliation.
-- Prepaid session-pack refunds: unused unreserved sessions only. Consumed/expired/
-  unavailable sessions are non-refundable. Fully refunded packs become `voided`.
+  support-approved `BillingRefundApproval` created with a server-verified
+  `VerifiedSupportApproverContext` (`support_admin` or `billing_operator` — never
+  an ordinary organization member or raw caller-supplied UUID).
+- Refund approval recovery: `approval.status` transitions to `'applied'` ONLY
+  AFTER the corresponding refund operation (including `apply_credit_reversal` RPC)
+  durably succeeds. Failed/uncertain RPCs leave the approval recoverable in
+  `'approved'` state for safe idempotent retry.
+- Target binding: every refund verifies `approval.target_id` matches the target
+  subscription, credit account, or prepaid session pack.
+- Closed-account purchased-credit refunds: eligibility honestly distinguishes
+  genuinely unused, unexpired, unreserved purchased credits from consumed,
+  expired, and reserved credits without ever reopening closed accounts or
+  creating negative balances.
+- Subscription full refund: immediately revokes paid access (read-only dashboard,
+  data & audit history preserved). Partial refund does NOT auto-cancel.
+- Prepaid session-pack refunds: unused unreserved sessions only. Fully refunded
+  packs become `'voided'` while preserving original `granted_sessions` provenance.
 - Disputes / chargebacks are distinct from normal refunds:
-  - Open dispute: restricts paid features (`dispute_frozen=True`), preserves data
-    and history, freezes unused purchased credits and prepaid session packs, blocks
-    NEW visitor conversations on published chatbots while letting existing active
-    conversations finish where operationally safe.
-  - Won: restores paid access, unfreezes eligible balances, restores chatbot access.
-  - Lost: revokes paid access, preserves all records, never creates negative debt.
+  - Open dispute derives frozen session/credit amounts from authoritative
+    persisted records (never arbitrary caller-supplied integers), restricts paid
+    features (`dispute_frozen=True`), blocks new visitor conversations on
+    published chatbots, and allows existing active conversations to continue.
+  - Won: unfreezes dispute without resurrecting independently restricted/expired
+    subscriptions.
+  - Lost: revokes paid access permanently while preserving all audit records.
 """
 
 from __future__ import annotations
@@ -46,15 +55,45 @@ from app.services.billing.lifecycle_service import (
 
 
 class RefundNotApprovedError(Exception):
-    """Raised when a refund is attempted without explicit support approval."""
+    """Raised when a refund is attempted without verified support approval."""
+
+
+class RefundAuthorizationError(Exception):
+    """Raised when caller is not a server-verified support/billing operator."""
 
 
 class RefundEligibilityError(Exception):
-    """Raised when requested refund violates eligibility or reservation rules."""
+    """Raised when requested refund violates eligibility, target, or reservation rules."""
 
 
 class DisputeError(Exception):
     """Base error for payment dispute lifecycle operations."""
+
+
+_ALLOWED_APPROVER_ROLES: frozenset[str] = frozenset({"support_admin", "billing_operator"})
+
+
+@dataclass(frozen=True)
+class VerifiedSupportApproverContext:
+    """Trusted server-side proof that an authorized support operator approved a refund.
+
+    NEVER construct directly from untrusted client payloads or ordinary org roles.
+    """
+
+    user_id: uuid.UUID
+    role: Literal["support_admin", "billing_operator"]
+    source: Literal["server_verified_support"] = "server_verified_support"
+    requester_user_id: uuid.UUID | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.user_id, uuid.UUID):
+            raise RefundAuthorizationError("Verified support approver user_id must be a UUID.")
+        if self.role not in _ALLOWED_APPROVER_ROLES:
+            raise RefundAuthorizationError(
+                f"Role '{self.role}' is not authorized to approve refunds."
+            )
+        if self.source != "server_verified_support":
+            raise RefundAuthorizationError("Invalid support approver provenance source.")
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -79,10 +118,18 @@ async def create_support_refund_approval(
     requested_amount: int,
     approved_amount: int,
     reason: str,
-    approved_by_user_id: uuid.UUID,
+    approver: VerifiedSupportApproverContext,
     idempotency_key: str,
 ) -> BillingRefundApproval:
-    """Persist explicit support-approval provenance for a genuine refund request."""
+    """Persist explicit support-approval provenance for a genuine refund request.
+
+    Requires a server-verified `VerifiedSupportApproverContext` — ordinary
+    organization members and raw caller-supplied UUIDs are rejected.
+    """
+    if not isinstance(approver, VerifiedSupportApproverContext):
+        raise RefundAuthorizationError(
+            "VerifiedSupportApproverContext is required; raw approver IDs are not accepted."
+        )
     clean_reason = _require_non_empty(reason, "reason")
     clean_idem = _require_non_empty(idempotency_key, "idempotency_key")
     if refund_scope not in ("subscription", "purchased_credits", "session_pack"):
@@ -99,6 +146,14 @@ async def create_support_refund_approval(
         )
     ).scalar_one_or_none()
     if existing is not None:
+        if (
+            existing.refund_scope != refund_scope
+            or existing.target_id != target_id
+            or existing.approved_amount != approved_amount
+        ):
+            raise RefundEligibilityError(
+                "Refund approval idempotency_key conflict with existing approval."
+            )
         return existing
 
     approval = BillingRefundApproval(
@@ -109,7 +164,7 @@ async def create_support_refund_approval(
         requested_amount=requested_amount,
         approved_amount=approved_amount,
         reason=clean_reason,
-        approved_by_user_id=approved_by_user_id,
+        approved_by_user_id=approver.user_id,
         idempotency_key=clean_idem,
         status="approved",
     )
@@ -125,6 +180,7 @@ async def _load_verified_approval(
     approval_id: uuid.UUID | None,
     organization_id: uuid.UUID,
     expected_scope: str,
+    expected_target_id: uuid.UUID,
 ) -> BillingRefundApproval:
     if approval_id is None:
         raise RefundNotApprovedError("Support approval_id is required for every refund.")
@@ -144,6 +200,8 @@ async def _load_verified_approval(
         raise RefundEligibilityError(
             f"Approval scope '{approval.refund_scope}' does not match '{expected_scope}'."
         )
+    if approval.target_id != expected_target_id:
+        raise RefundEligibilityError("Approval target_id does not match the requested refund target.")
     return approval
 
 
@@ -154,22 +212,23 @@ class CreditRefundEligibility:
     non_refundable_consumed_micro_credits: int
     non_refundable_expired_micro_credits: int
     account_status: str
+    requires_reconciliation_without_reopen: bool = False
 
 
 def evaluate_purchased_credit_refund_eligibility(
     account: CreditAccountRecord,
 ) -> CreditRefundEligibility:
-    """Compute exact refundable unused purchased credits (consumed/expired/reserved excluded)."""
+    """Compute exact refundable unused purchased credits (consumed/expired/reserved excluded).
+
+    For `closed` accounts:
+    - Expired credits (including those expired under the 10-day inactivity policy)
+      are strictly non-refundable (`expired_credits` subtracted).
+    - If genuinely unused/unexpired/unreserved balance remains on a closed account,
+      it is reported as eligible with `requires_reconciliation_without_reopen=True`
+      so it can be refunded via append-only reversal records without reopening.
+    """
     if account.pool_type != "purchased":
         raise RefundEligibilityError("Credit refund eligibility applies only to purchased credit accounts.")
-    if account.status == "closed":
-        return CreditRefundEligibility(
-            eligible_micro_credits=0,
-            blocked_by_reservation_micro_credits=account.reserved_credits,
-            non_refundable_consumed_micro_credits=account.consumed_credits,
-            non_refundable_expired_micro_credits=account.expired_credits,
-            account_status=account.status,
-        )
     available = max(0, account.available_credits)
     return CreditRefundEligibility(
         eligible_micro_credits=available,
@@ -177,12 +236,13 @@ def evaluate_purchased_credit_refund_eligibility(
         non_refundable_consumed_micro_credits=account.consumed_credits,
         non_refundable_expired_micro_credits=account.expired_credits,
         account_status=account.status,
+        requires_reconciliation_without_reopen=(account.status == "closed" and available > 0),
     )
 
 
 @dataclass(frozen=True)
 class SubscriptionRefundResult:
-    action: Literal["revoked_full_refund", "retained_partial_refund"]
+    action: Literal["revoked_full_refund", "retained_partial_refund", "already_applied"]
     subscription_id: uuid.UUID
     organization_id: uuid.UUID
     status: SubscriptionStatus
@@ -198,16 +258,13 @@ async def apply_approved_subscription_refund(
     approval_id: uuid.UUID | None,
     is_full_refund: bool,
 ) -> SubscriptionRefundResult:
-    """Apply a support-approved subscription refund.
-
-    - Full refund: immediately revokes paid access (read-only dashboard, data preserved).
-    - Partial refund: does NOT automatically cancel the subscription.
-    """
+    """Apply a support-approved subscription refund atomically inside a single DB transaction."""
     approval = await _load_verified_approval(
         db,
         approval_id=approval_id,
         organization_id=organization_id,
         expected_scope="subscription",
+        expected_target_id=subscription_id,
     )
     pair = (
         await db.execute(
@@ -226,6 +283,22 @@ async def apply_approved_subscription_refund(
     if (getattr(sub, "environment", "") or "").strip().lower() != environment.strip().lower():
         await db.rollback()
         raise BillingLifecycleTenantError("Environment mismatch on subscription refund.")
+
+    if approval.status == "applied":
+        is_ro = sub.status in (
+            SubscriptionStatus.canceled,
+            SubscriptionStatus.unpaid,
+            SubscriptionStatus.incomplete_expired,
+            SubscriptionStatus.paused,
+        )
+        await db.commit()
+        return SubscriptionRefundResult(
+            action="already_applied",
+            subscription_id=sub.id,
+            organization_id=organization_id,
+            status=sub.status,
+            dashboard_read_only=is_ro,
+        )
 
     approval.status = "applied"
     if is_full_refund:
@@ -267,16 +340,29 @@ async def apply_approved_purchased_credit_refund(
     actor_user_id: uuid.UUID,
     account_snapshot: CreditAccountRecord,
 ) -> CreditLedgerReversalRecord:
-    """Refund eligible unused purchased credits via `apply_credit_reversal`.
+    """Refund eligible unused purchased credits with crash/failure-safe approval state.
 
-    Blocks immediate refund of reserved credits until in-flight inference resolves.
-    Never reopens closed accounts; records shortfalls for reconciliation.
+    Guarantees:
+    - Approval stays in `'approved'` state until `credit_client.apply_credit_reversal`
+      durably returns success (never prematurely marked `'applied'` before the RPC).
+    - If the RPC fails or times out, retrying with the same `idempotency_key` safely
+      completes without double-refunding.
+    - Blocks immediate refund of reserved credits until in-flight inference resolves.
+    - Never reopens closed accounts; records shortfalls for reconciliation.
     """
+    if (
+        isinstance(requested_refund_micros, bool)
+        or not isinstance(requested_refund_micros, int)
+        or requested_refund_micros <= 0
+    ):
+        raise BillingLifecycleValidationError("requested_refund_micros must be a positive integer.")
+
     approval = await _load_verified_approval(
         db,
         approval_id=approval_id,
         organization_id=tenant.organization_id,
         expected_scope="purchased_credits",
+        expected_target_id=credit_account_id,
     )
     if requested_refund_micros > approval.approved_amount:
         await db.rollback()
@@ -284,8 +370,7 @@ async def apply_approved_purchased_credit_refund(
 
     elig = evaluate_purchased_credit_refund_eligibility(account_snapshot)
     if (
-        account_snapshot.status != "closed"
-        and elig.blocked_by_reservation_micro_credits > 0
+        elig.blocked_by_reservation_micro_credits > 0
         and requested_refund_micros > elig.eligible_micro_credits
     ):
         await db.rollback()
@@ -294,10 +379,12 @@ async def apply_approved_purchased_credit_refund(
         )
 
     reason = approval.reason
-    approval.status = "applied"
-    await db.commit()
+    approval_uuid = approval.id
+    # Release local lock BEFORE calling external credit-ledger RPC.
+    # Approval intentionally remains status='approved' until RPC succeeds!
+    await db.rollback()
 
-    return await credit_client.apply_credit_reversal(
+    reversal = await credit_client.apply_credit_reversal(
         tenant=tenant,
         credit_account_id=credit_account_id,
         billing_period_id=billing_period_id,
@@ -307,8 +394,24 @@ async def apply_approved_purchased_credit_refund(
         idempotency_key=idempotency_key,
         reason=reason,
         actor_user_id=actor_user_id,
-        approval_id=approval.id,
+        approval_id=approval_uuid,
     )
+
+    # Mark approval applied ONLY after the ledger RPC durably succeeded.
+    approval_u = (
+        await db.execute(
+            select(BillingRefundApproval)
+            .where(
+                BillingRefundApproval.id == approval_uuid,
+                BillingRefundApproval.organization_id == tenant.organization_id,
+            )
+            .with_for_update()
+        )
+    ).scalar_one()
+    if approval_u.status != "applied":
+        approval_u.status = "applied"
+    await db.commit()
+    return reversal
 
 
 @dataclass(frozen=True)
@@ -317,6 +420,7 @@ class SessionPackRefundResult:
     refunded_sessions: int
     remaining_sessions: int
     pack_status: str
+    already_applied: bool = False
 
 
 async def apply_approved_session_pack_refund(
@@ -336,6 +440,7 @@ async def apply_approved_session_pack_refund(
         approval_id=approval_id,
         organization_id=organization_id,
         expected_scope="session_pack",
+        expected_target_id=pack_id,
     )
     if requested_sessions > approval.approved_amount:
         await db.rollback()
@@ -354,6 +459,17 @@ async def apply_approved_session_pack_refund(
     if pack is None or pack.organization_id != organization_id:
         await db.rollback()
         raise BillingLifecycleTenantError("Prepaid session pack not found for organization.")
+
+    if approval.status == "applied":
+        await db.commit()
+        return SessionPackRefundResult(
+            pack_id=pack.id,
+            refunded_sessions=0,
+            remaining_sessions=max(0, pack.granted_sessions - pack.consumed_sessions),
+            pack_status=pack.status,
+            already_applied=True,
+        )
+
     if pack.status == "voided":
         await db.rollback()
         raise RefundEligibilityError("Session pack is already voided/unavailable.")
@@ -393,10 +509,14 @@ async def open_payment_dispute(
     environment: str,
     reason: str,
     idempotency_key: str,
-    frozen_credit_micros: int = 0,
-    frozen_sessions: int = 0,
+    purchased_credit_accounts: list[CreditAccountRecord] | None = None,
 ) -> BillingDispute:
-    """Open an unresolved payment dispute: restrict paid features & freeze unused balances."""
+    """Open an unresolved payment dispute using authoritative persisted frozen balances.
+
+    Derives `frozen_sessions` directly from active `PrepaidSessionPack` rows and
+    `frozen_credit_micros` from verified `purchased_credit_accounts` snapshots
+    (never trusts arbitrary caller-supplied integers).
+    """
     clean_env = (environment or "").strip().lower()
     if clean_env not in ("test", "live"):
         raise BillingLifecycleValidationError("environment must be 'test' or 'live'.")
@@ -432,6 +552,28 @@ async def open_payment_dispute(
         await db.rollback()
         raise BillingLifecycleTenantError("Environment mismatch on dispute creation.")
 
+    # Derive authoritative frozen prepaid session balance from DB (never caller-supplied).
+    packs = (
+        await db.execute(
+            select(PrepaidSessionPack).where(
+                PrepaidSessionPack.organization_id == organization_id,
+                PrepaidSessionPack.status == "active",
+            )
+        )
+    ).scalars().all()
+    derived_frozen_sessions = sum(max(0, p.granted_sessions - p.consumed_sessions) for p in packs)
+
+    # Derive authoritative frozen purchased credit balance from verified snapshots scoped to org.
+    derived_frozen_credits = 0
+    if purchased_credit_accounts:
+        for acct in purchased_credit_accounts:
+            if (
+                acct.organization_id == organization_id
+                and acct.pool_type == "purchased"
+                and acct.status in ("active", "closing")
+            ):
+                derived_frozen_credits += max(0, acct.available_credits)
+
     sub.dispute_frozen = True
     sub.dispute_status = "open"
 
@@ -444,8 +586,8 @@ async def open_payment_dispute(
         environment=clean_env,
         status="open",
         reason=clean_reason,
-        frozen_credit_micros=max(0, frozen_credit_micros),
-        frozen_sessions=max(0, frozen_sessions),
+        frozen_credit_micros=derived_frozen_credits,
+        frozen_sessions=derived_frozen_sessions,
         idempotency_key=clean_idem,
     )
     db.add(dispute)
@@ -461,9 +603,11 @@ async def resolve_payment_dispute(
     dispute_id: uuid.UUID,
     outcome: Literal["won", "lost"],
 ) -> BillingDispute:
-    """Resolve an open dispute:
+    """Resolve an open dispute without resurrecting independently restricted subscriptions.
 
-    - `won`: restores paid access and unfreezes eligible balances.
+    - `won`: clears `dispute_frozen` and records `'won'`. Never overrides an
+      independent restriction (`canceled`, `unpaid`, `incomplete_expired`, `paused`,
+      or expired period).
     - `lost`: revokes paid access permanently while preserving all audit records.
     """
     if outcome not in ("won", "lost"):
