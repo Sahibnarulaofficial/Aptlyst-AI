@@ -74,10 +74,12 @@ jobs:
               engine.dispose()
           PY
 
-      - name: Migrate isolated database to Alembic head (a0b1c2d3e4f9)
+      - name: Migrate isolated database to Alembic head (b1c2d3e4f5a0) with downgrade/re-upgrade check
         working-directory: apps/api
         run: |
-          python -m alembic upgrade a0b1c2d3e4f9
+          python -m alembic upgrade b1c2d3e4f5a0
+          python -m alembic downgrade a0b1c2d3e4f9
+          python -m alembic upgrade b1c2d3e4f5a0
           python -m alembic heads
 
       - name: Run Stage F.4.4 unit, schema, and PostgreSQL 16 concurrency tests
@@ -89,7 +91,9 @@ jobs:
             tests/test_postgres_stage_f44_session_accounting.py \
             tests/test_stage_f3_schema_models.py \
             tests/test_stage_f52_billing_lifecycle.py \
-            tests/test_postgres_stage_f52_billing_lifecycle.py
+            tests/test_postgres_stage_f52_billing_lifecycle.py \
+            tests/test_stage_f54_billing_events_models.py \
+            tests/test_postgres_stage_f54_billing_events.py
 
       - name: Upload Stage F.4.4 JUnit artifact
         if: always()
