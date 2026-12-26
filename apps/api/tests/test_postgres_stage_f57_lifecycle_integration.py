@@ -118,8 +118,10 @@ async def test_pg16_f57_session_pack_dispatch_onboarding_and_readonly_guard() ->
                 await enforce_dashboard_mutation_access(s, organization_id=org_id)
             assert exc_info.value.status_code == 403
 
-        # 4. Activate paid subscription -> takes precedence; session_pack_purchased event succeeds via RPC
+        # 4. Activate paid subscription & matching paid billing period -> takes precedence;
+        #    session_pack_purchased event succeeds via RPC
         paid_sub_id = uuid.uuid4()
+        paid_bp_id = uuid.uuid4()
         async with factory() as s:
             await s.execute(
                 text(
@@ -132,6 +134,25 @@ async def test_pg16_f57_session_pack_dispatch_onboarding_and_readonly_guard() ->
                     "id": paid_sub_id,
                     "org": org_id,
                     "pcid": f"cust_{paid_sub_id.hex[:12]}",
+                    "ps": now - timedelta(minutes=5),
+                    "pe": now + timedelta(days=30),
+                },
+            )
+            await s.execute(
+                text("UPDATE public.organization_billing_periods SET is_active = false WHERE id = :id"),
+                {"id": bp_row.id},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO public.organization_billing_periods "
+                    "(id, organization_id, subscription_id, plan_tier, monthly_token_quota, "
+                    "period_start, period_end, is_active, is_blocked) "
+                    "VALUES (:id, :org, :sub, 'starter', 1000000, :ps, :pe, true, false)"
+                ),
+                {
+                    "id": paid_bp_id,
+                    "org": org_id,
+                    "sub": paid_sub_id,
                     "ps": now - timedelta(minutes=5),
                     "pe": now + timedelta(days=30),
                 },
@@ -152,7 +173,7 @@ async def test_pg16_f57_session_pack_dispatch_onboarding_and_readonly_guard() ->
             secret_bytes=ad_secret,
             organization_id=org_id,
             subscription_id=paid_sub_id,
-            billing_period_id=bp_row.id,
+            billing_period_id=paid_bp_id,
             granted_sessions=150,
             idempotency_key=idem,
             purchase_reference=ref,
@@ -165,7 +186,7 @@ async def test_pg16_f57_session_pack_dispatch_onboarding_and_readonly_guard() ->
             event_type=InternalBillingEventType.SESSION_PACK_PURCHASED,
             organization_id=org_id,
             subscription_id=paid_sub_id,
-            billing_period_id=bp_row.id,
+            billing_period_id=paid_bp_id,
             plan_tier="starter",
             environment="test",
             effective_at=now,
