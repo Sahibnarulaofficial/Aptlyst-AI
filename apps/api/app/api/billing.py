@@ -3,29 +3,58 @@
 import logging
 import urllib.parse
 import uuid
-from typing import Annotated, Any
+from datetime import datetime, timezone
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import case, select
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from sqlalchemy import case, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.organizations import _require_org_role
 from app.auth.dependencies import AuthenticatedUser
-from app.config import settings
-from app.db.session import AsyncSessionFactory, get_db, get_session_factory
+from app.config import settings, validate_deployment_environment
+from app.db.session import (
+    AsyncSessionFactory,
+    get_credit_ledger_runtime_session_factory,
+    get_db,
+    get_session_factory,
+)
 from app.models.billing import OrganizationBillingPeriod
 from app.models.organization import MemberRole, Organization
+from app.models.runtime_config_and_sessions import PrepaidSessionPack, SessionAllowance
 from app.models.subscription import Subscription, SubscriptionStatus
 from app.schemas.billing import (
+    BillingCreditsOut,
     BillingPeriodOut,
+    BillingSessionsOut,
     BillingSubscriptionOut,
+    BillingTrialOut,
+    CreditLedgerEntryOut,
+    CreditPoolBalanceOut,
+    PrepaidSessionPackOut,
     RazorpayCheckoutVerificationIn,
     RazorpayCheckoutVerificationOut,
     RazorpaySubscriptionCheckoutOut,
+    SessionAllowanceOut,
     StripeBillingPortalOut,
     StripeCheckoutSessionOut,
     StripeCustomerOut,
+)
+from app.services.billing.credit_conversion import MICRO_CREDITS_PER_CREDIT
+from app.services.billing.credit_ledger import (
+    CreditAccountRecord,
+    CreditLedgerError,
+    CreditLedgerRPCClient,
+    CreditLedgerTokenSigner,
+    HMACKeyring,
+    VerifiedTenantContext,
+)
+from app.services.billing.session_packs import get_organization_session_balance
+from app.services.billing.trial_lifecycle import (
+    FREE_TRIAL_DURATION_DAYS,
+    TRIAL_PLAN_TIER,
+    resolve_dashboard_access,
 )
 from app.services.billing.razorpay.checkout import (
     ActiveSubscriptionExistsError as RazorpayActiveSubscriptionExistsError,
@@ -664,6 +693,488 @@ async def get_billing_subscription(
         has_stripe_customer=has_stripe_customer,
         stripe_enabled=stripe_enabled,
         billing_period=billing_period_out,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Stage F.6.2 — Customer-Facing Balance & Usage Read APIs (Strictly Read-Only)
+# ---------------------------------------------------------------------------
+def _format_micro_credits(value: int) -> str:
+    """Format integer micro-credits as an exact fixed-scale decimal string (zero floats)."""
+    sign = "-" if value < 0 else ""
+    abs_val = -value if value < 0 else value
+    whole, frac = divmod(abs_val, MICRO_CREDITS_PER_CREDIT)
+    return f"{sign}{whole}.{frac:06d}"
+
+
+def _ensure_utc_dt(dt: datetime) -> datetime:
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _to_pool_balance_out(account: CreditAccountRecord) -> CreditPoolBalanceOut:
+    available = account.available_credits
+    return CreditPoolBalanceOut(
+        account_id=account.id,
+        pool_type=account.pool_type,
+        status=account.status,
+        granted_micro_credits=account.granted_credits,
+        granted_credits=_format_micro_credits(account.granted_credits),
+        consumed_micro_credits=account.consumed_credits,
+        consumed_credits=_format_micro_credits(account.consumed_credits),
+        reserved_micro_credits=account.reserved_credits,
+        reserved_credits=_format_micro_credits(account.reserved_credits),
+        expired_micro_credits=account.expired_credits,
+        expired_credits=_format_micro_credits(account.expired_credits),
+        absorbed_overrun_micro_credits=account.absorbed_overrun_credits,
+        absorbed_overrun_credits=_format_micro_credits(account.absorbed_overrun_credits),
+        available_micro_credits=available,
+        available_credits=_format_micro_credits(available),
+        expired_at=account.expired_at,
+    )
+
+
+def get_credit_ledger_read_client() -> CreditLedgerRPCClient | None:
+    """Return a least-privilege read RPC client when configured; fail closed to None otherwise."""
+    if not settings.credit_ledger_enabled:
+        return None
+    keyring_raw = settings.credit_ledger_hmac_keyring_json.get_secret_value().strip()
+    runtime_url = settings.credit_ledger_runtime_database_url.get_secret_value().strip()
+    if not keyring_raw or not runtime_url:
+        return None
+    try:
+        keyring = HMACKeyring.from_json_config(
+            keyring_raw,
+            deployment_env=settings.environment,
+        )
+        runtime_factory = get_credit_ledger_runtime_session_factory()
+        signer = CreditLedgerTokenSigner(keyring)
+        return CreditLedgerRPCClient(
+            signer=signer,
+            runtime_session_factory=runtime_factory,
+            read_session_factory=runtime_factory,
+        )
+    except Exception:
+        logger.warning("credit_ledger.read_client_unavailable")
+        return None
+
+
+CreditLedgerReadClient = Annotated[
+    CreditLedgerRPCClient | None, Depends(get_credit_ledger_read_client)
+]
+
+
+@router.get(
+    "/credits",
+    response_model=BillingCreditsOut,
+    status_code=status.HTTP_200_OK,
+)
+async def get_billing_credits(
+    org_id: uuid.UUID,
+    current_user: AuthenticatedUser,
+    db: DbSession,
+    ledger_client: CreditLedgerReadClient,
+    include_entries: bool = Query(default=False),
+    pool_type: Literal["included", "purchased"] | None = Query(default=None),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=10_000),
+) -> BillingCreditsOut:
+    """Return read-only Aptlyst Credits balances and optional paginated ledger history.
+
+    Guarantees:
+    - Authentication required (401); verified org membership (404 for non-members).
+    - Uses existing HMAC-authenticated `billing_ledger.*` read RPCs exclusively.
+    - Exact integer micro-credits (`1 Credit = 1,000,000 micro-credits`) and exact
+      decimal strings — no binary floats, no USD or token-equivalent balances.
+    - Separates `included` and `purchased` pools; never mixes BYOK usage.
+    - Explicitly distinguishes unconfigured/unprovisioned state from a zero balance.
+    - Strictly read-only: zero mutations.
+    """
+    await _require_org_role(org_id, current_user.id, db, minimum_role=MemberRole.member)
+
+    org = await db.get(Organization, org_id)
+    if org is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Organization not found",
+        )
+
+    active_bp = (
+        await db.execute(
+            select(OrganizationBillingPeriod).where(
+                OrganizationBillingPeriod.organization_id == org_id,
+                OrganizationBillingPeriod.is_active == True,
+            )
+        )
+    ).scalar_one_or_none()
+
+    if ledger_client is None:
+        return BillingCreditsOut(
+            organization_id=org_id,
+            billing_period_id=active_bp.id if active_bp is not None else None,
+            status="unprovisioned",
+            ledger_configured=False,
+            provisioned=False,
+            micro_credits_per_credit=MICRO_CREDITS_PER_CREDIT,
+            byok_excluded=True,
+            entries=[],
+            entries_limit=limit if include_entries else None,
+            entries_offset=offset if include_entries else None,
+        )
+
+    if active_bp is None:
+        return BillingCreditsOut(
+            organization_id=org_id,
+            billing_period_id=None,
+            status="unprovisioned",
+            ledger_configured=True,
+            provisioned=False,
+            micro_credits_per_credit=MICRO_CREDITS_PER_CREDIT,
+            byok_excluded=True,
+            entries=[],
+            entries_limit=limit if include_entries else None,
+            entries_offset=offset if include_entries else None,
+        )
+
+    tenant = VerifiedTenantContext(
+        organization_id=org_id,
+        source="membership_verified",
+        actor_user_id=current_user.id,
+    )
+
+    try:
+        accounts = await ledger_client.list_credit_accounts(
+            tenant=tenant,
+            billing_period_id=active_bp.id,
+            limit=100,
+            offset=0,
+        )
+    except CreditLedgerError as exc:
+        logger.warning(
+            "credit_ledger.read_accounts_failed org=%s code=%s",
+            org_id,
+            exc.code.value,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Credit balance is temporarily unavailable",
+        ) from exc
+
+    if not accounts:
+        return BillingCreditsOut(
+            organization_id=org_id,
+            billing_period_id=active_bp.id,
+            status="unprovisioned",
+            ledger_configured=True,
+            provisioned=False,
+            micro_credits_per_credit=MICRO_CREDITS_PER_CREDIT,
+            byok_excluded=True,
+            entries=[],
+            entries_limit=limit if include_entries else None,
+            entries_offset=offset if include_entries else None,
+        )
+
+    included_acct = next((a for a in accounts if a.pool_type == "included"), None)
+    purchased_acct = next((a for a in accounts if a.pool_type == "purchased"), None)
+
+    included_out = _to_pool_balance_out(included_acct) if included_acct is not None else None
+    purchased_out = _to_pool_balance_out(purchased_acct) if purchased_acct is not None else None
+
+    counted = [a for a in (included_acct, purchased_acct) if a is not None]
+    total_granted = sum(a.granted_credits for a in counted)
+    total_consumed = sum(a.consumed_credits for a in counted)
+    total_reserved = sum(a.reserved_credits for a in counted)
+    total_expired = sum(a.expired_credits for a in counted)
+    total_available = sum(a.available_credits for a in counted)
+
+    entries_out: list[CreditLedgerEntryOut] = []
+    if include_entries:
+        target_accounts = [
+            a for a in counted if (pool_type is None or a.pool_type == pool_type)
+        ]
+        try:
+            raw_entries = []
+            for acct in target_accounts:
+                acct_entries = await ledger_client.list_credit_ledger_entries(
+                    tenant=tenant,
+                    credit_account_id=acct.id,
+                    billing_period_id=active_bp.id,
+                    pool_type=acct.pool_type,
+                    limit=limit,
+                    offset=offset,
+                )
+                raw_entries.extend(acct_entries)
+        except CreditLedgerError as exc:
+            logger.warning(
+                "credit_ledger.read_entries_failed org=%s code=%s",
+                org_id,
+                exc.code.value,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Credit usage history is temporarily unavailable",
+            ) from exc
+
+        raw_entries.sort(key=lambda e: (e.created_at, str(e.id)), reverse=True)
+        for entry in raw_entries[:limit]:
+            entries_out.append(
+                CreditLedgerEntryOut(
+                    id=entry.id,
+                    credit_account_id=entry.credit_account_id,
+                    pool_type=entry.pool_type,
+                    entry_type=entry.entry_type,
+                    amount_micro_credits=entry.amount_credits,
+                    amount_credits=_format_micro_credits(entry.amount_credits),
+                    provider=entry.provider,
+                    model_name=entry.model_name,
+                    conversion_version=entry.conversion_version,
+                    reconciliation_required=entry.reconciliation_required,
+                    reason=entry.reason,
+                    created_at=entry.created_at,
+                )
+            )
+
+    return BillingCreditsOut(
+        organization_id=org_id,
+        billing_period_id=active_bp.id,
+        status="provisioned",
+        ledger_configured=True,
+        provisioned=True,
+        micro_credits_per_credit=MICRO_CREDITS_PER_CREDIT,
+        included=included_out,
+        purchased=purchased_out,
+        total_granted_micro_credits=total_granted,
+        total_granted_credits=_format_micro_credits(total_granted),
+        total_consumed_micro_credits=total_consumed,
+        total_consumed_credits=_format_micro_credits(total_consumed),
+        total_reserved_micro_credits=total_reserved,
+        total_reserved_credits=_format_micro_credits(total_reserved),
+        total_expired_micro_credits=total_expired,
+        total_expired_credits=_format_micro_credits(total_expired),
+        total_available_micro_credits=total_available,
+        total_available_credits=_format_micro_credits(total_available),
+        byok_excluded=True,
+        entries=entries_out,
+        entries_limit=limit if include_entries else None,
+        entries_offset=offset if include_entries else None,
+    )
+
+
+@router.get(
+    "/sessions",
+    response_model=BillingSessionsOut,
+    status_code=status.HTTP_200_OK,
+)
+async def get_billing_sessions(
+    org_id: uuid.UUID,
+    current_user: AuthenticatedUser,
+    db: DbSession,
+) -> BillingSessionsOut:
+    """Return read-only conversation session allowance and FIFO prepaid pack balances.
+
+    Guarantees:
+    - Authentication required (401); verified org membership (404 for non-members).
+    - Separates included monthly allowance from prepaid session packs (FIFO order).
+    - Never invents monthly quotas from plan names; reports explicit unprovisioned state.
+    - Uses authoritative PostgreSQL `clock_timestamp()` for usability evaluation.
+    - Strictly read-only: zero mutations.
+    """
+    await _require_org_role(org_id, current_user.id, db, minimum_role=MemberRole.member)
+
+    org = await db.get(Organization, org_id)
+    if org is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Organization not found",
+        )
+
+    _, is_prod = validate_deployment_environment(getattr(settings, "environment", None))
+    env = "live" if is_prod else "test"
+    db_now = _ensure_utc_dt((await db.execute(select(func.clock_timestamp()))).scalar_one())
+
+    balance = await get_organization_session_balance(
+        db,
+        organization_id=org_id,
+        environment=env,
+        now=db_now,
+    )
+
+    active_bp = (
+        await db.execute(
+            select(OrganizationBillingPeriod).where(
+                OrganizationBillingPeriod.organization_id == org_id,
+                OrganizationBillingPeriod.is_active == True,
+            )
+        )
+    ).scalar_one_or_none()
+
+    allowance_out: SessionAllowanceOut | None = None
+    if active_bp is not None:
+        allowance = (
+            await db.execute(
+                select(SessionAllowance).where(
+                    SessionAllowance.organization_id == org_id,
+                    SessionAllowance.billing_period_id == active_bp.id,
+                    SessionAllowance.status == "active",
+                )
+            )
+        ).scalar_one_or_none()
+        if allowance is not None:
+            allowance_out = SessionAllowanceOut(
+                id=allowance.id,
+                billing_period_id=allowance.billing_period_id,
+                granted_sessions=allowance.granted_sessions,
+                consumed_sessions=allowance.consumed_sessions,
+                remaining_sessions=max(0, allowance.granted_sessions - allowance.consumed_sessions),
+                status=allowance.status,
+            )
+
+    packs = (
+        await db.execute(
+            select(PrepaidSessionPack)
+            .where(
+                PrepaidSessionPack.organization_id == org_id,
+                PrepaidSessionPack.status == "active",
+            )
+            .order_by(PrepaidSessionPack.purchased_at.asc(), PrepaidSessionPack.id.asc())
+        )
+    ).scalars().all()
+
+    pack_outs = [
+        PrepaidSessionPackOut(
+            id=p.id,
+            purchase_reference=p.purchase_reference,
+            granted_sessions=p.granted_sessions,
+            consumed_sessions=p.consumed_sessions,
+            remaining_sessions=max(0, p.granted_sessions - p.consumed_sessions),
+            status=p.status,
+            purchased_at=_ensure_utc_dt(p.purchased_at),
+        )
+        for p in packs
+    ]
+
+    if allowance_out is None and not pack_outs:
+        session_status: Literal["usable", "inactive_preserved", "unprovisioned"] = "unprovisioned"
+    elif balance.usable_now:
+        session_status = "usable"
+    else:
+        session_status = "inactive_preserved"
+
+    return BillingSessionsOut(
+        organization_id=org_id,
+        billing_period_id=active_bp.id if active_bp is not None else None,
+        period_start=_ensure_utc_dt(active_bp.period_start) if active_bp is not None else None,
+        period_end=_ensure_utc_dt(active_bp.period_end) if active_bp is not None else None,
+        status=session_status,
+        included_allowance_provisioned=allowance_out is not None,
+        included_allowance=allowance_out,
+        prepaid_packs=pack_outs,
+        active_pack_count=balance.active_pack_count,
+        included_remaining=balance.included_remaining,
+        prepaid_remaining=balance.prepaid_remaining,
+        total_remaining=balance.included_remaining + balance.prepaid_remaining,
+        usable_now=balance.usable_now,
+        consumption_order="included_first_then_prepaid_fifo",
+        inactivity_preserves_prepaid_packs=True,
+    )
+
+
+@router.get(
+    "/trial",
+    response_model=BillingTrialOut,
+    status_code=status.HTTP_200_OK,
+)
+async def get_billing_trial(
+    org_id: uuid.UUID,
+    current_user: AuthenticatedUser,
+    db: DbSession,
+) -> BillingTrialOut:
+    """Return read-only authoritative free-trial status and dashboard access state.
+
+    Guarantees:
+    - Authentication required (401); verified org membership (404 for non-members).
+    - Uses authoritative PostgreSQL `clock_timestamp()` — never trusts frontend clocks.
+    - Reports persisted UTC start/expiry timestamps and remaining seconds.
+    - Distinguishes Groq-only free trials from valid paid subscriptions.
+    - Strictly read-only: zero mutations.
+    """
+    await _require_org_role(org_id, current_user.id, db, minimum_role=MemberRole.member)
+
+    org = await db.get(Organization, org_id)
+    if org is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Organization not found",
+        )
+
+    _, is_prod = validate_deployment_environment(getattr(settings, "environment", None))
+    env = "live" if is_prod else "test"
+    db_now = _ensure_utc_dt((await db.execute(select(func.clock_timestamp()))).scalar_one())
+
+    decision = await resolve_dashboard_access(
+        db,
+        organization_id=org_id,
+        environment=env,
+        now=db_now,
+    )
+
+    trial_sub = (
+        await db.execute(
+            select(Subscription)
+            .where(
+                Subscription.organization_id == org_id,
+                Subscription.environment == env,
+                Subscription.plan_tier == TRIAL_PLAN_TIER,
+            )
+            .order_by(Subscription.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+    trial_started_at = (
+        _ensure_utc_dt(trial_sub.current_period_start)
+        if trial_sub is not None and trial_sub.current_period_start is not None
+        else None
+    )
+    trial_ends_at = (
+        _ensure_utc_dt(trial_sub.current_period_end)
+        if trial_sub is not None and trial_sub.current_period_end is not None
+        else None
+    )
+
+    remaining_seconds: int | None = None
+    if trial_ends_at is not None:
+        delta = (trial_ends_at - db_now).total_seconds()
+        remaining_seconds = max(0, int(delta))
+
+    if decision.is_paid:
+        trial_status: Literal["active", "expired", "superseded_by_paid", "not_started"] = (
+            "superseded_by_paid"
+        )
+    elif decision.is_trial and not decision.is_read_only:
+        trial_status = "active"
+    elif decision.is_trial and decision.is_read_only:
+        trial_status = "expired"
+    else:
+        trial_status = "not_started"
+
+    return BillingTrialOut(
+        organization_id=org_id,
+        status=trial_status,
+        has_trial=trial_sub is not None,
+        trial_started_at=trial_started_at,
+        trial_ends_at=trial_ends_at,
+        server_time=db_now,
+        remaining_seconds=remaining_seconds,
+        duration_days=FREE_TRIAL_DURATION_DAYS,
+        can_read=decision.can_read,
+        can_mutate=decision.can_mutate,
+        is_read_only=decision.is_read_only,
+        ai_available=bool(decision.can_mutate),
+        paid_subscription_active=decision.is_paid,
+        trial_inference_provider="groq",
+        reason=decision.reason,
     )
 
 

@@ -114,7 +114,9 @@ jobs:
             tests/test_stage_f57_lifecycle_integration.py \
             tests/test_postgres_stage_f57_lifecycle_integration.py \
             tests/test_stage_f61_billing_workers.py \
-            tests/test_postgres_stage_f61_billing_workers.py
+            tests/test_postgres_stage_f61_billing_workers.py \
+            tests/test_stage_f62_billing_read_apis.py \
+            tests/test_postgres_stage_f62_billing_read_apis.py
 
       - name: Upload Stage F.4.4 JUnit artifact
         if: always()
