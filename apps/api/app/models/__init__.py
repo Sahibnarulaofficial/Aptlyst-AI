@@ -23,6 +23,7 @@ MODEL_MODULE_NAMES: tuple[str, ...] = (
     "app.models.credit_ledger",
     "app.models.runtime_config_and_sessions",
     "app.models.internal_billing_event",
+    "app.models.prepaid_session_pack_event",
 )
 
 

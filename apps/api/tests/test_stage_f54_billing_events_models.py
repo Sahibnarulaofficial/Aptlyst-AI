@@ -90,6 +90,6 @@ def test_alembic_single_head_is_stage_f54() -> None:
     cfg = Config(str(api_dir / "alembic.ini"))
     cfg.set_main_option("script_location", str(api_dir / "alembic"))
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["e4f5a6b7c8d3"]
-    rev = script.get_revision("e4f5a6b7c8d3")
-    assert rev is not None and rev.down_revision == "d3e4f5a6b7c2"
+    assert script.get_heads() == ["f5a6b7c8d9e4"]
+    rev = script.get_revision("f5a6b7c8d9e4")
+    assert rev is not None and rev.down_revision == "e4f5a6b7c8d3"
