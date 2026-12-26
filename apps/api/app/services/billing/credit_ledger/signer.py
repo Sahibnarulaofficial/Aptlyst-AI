@@ -47,8 +47,12 @@ from app.services.billing.credit_ledger.contract import (
     EXPIRY_PAST_GRACE_SECONDS,
     HMAC_SHA256_DIGEST_BYTES,
     KEY_ID_PATTERN,
+    MAX_DISCOVERY_LIMIT,
+    MAX_DISCOVERY_OFFSET,
     MAX_PAGE_LIMIT,
     MAX_PAGE_OFFSET,
+    MIN_DISCOVERY_LIMIT,
+    MIN_DISCOVERY_OFFSET,
     MIN_PAGE_LIMIT,
     MIN_PAGE_OFFSET,
     MIN_SECRET_BYTES,
@@ -536,6 +540,83 @@ class CreditLedgerTokenSigner:
             str(exp_epoch),
         ]
         return self._sign_parts(key, parts)
+
+    def sign_account_discovery_token(
+        self,
+        *,
+        tenant: VerifiedTenantContext,
+        billing_period_id: uuid.UUID,
+        pool_type: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        ttl_seconds: int | None = None,
+        key_id: str | None = None,
+    ) -> str:
+        """Sign the 11-claim read token for `billing_ledger.list_credit_accounts`.
+
+        Matches migration `a0b1c2d3e4f9`:
+        `[5]=organization_id, [6]=NULL('-'), [7]=billing_period_id,
+         [8]=pool_type (nullable), [9]=limit (1..100), [10]=offset (0..10000), [11]=exp_epoch`.
+        """
+        verified = _assert_tenant_context(tenant)
+        now_dt, exp_epoch = self._now_and_exp(ttl_seconds)
+        key = self._keyring.get_signing_key(AUDIENCE_READ, now=now_dt, key_id=key_id)
+        parts = [
+            TOKEN_VERSION,
+            key.key_id,
+            AUDIENCE_READ,
+            "list_accounts",
+            _format_uuid_claim(verified.organization_id, nullable=False, field_name="organization_id"),
+            "-",
+            _format_uuid_claim(billing_period_id, nullable=False, field_name="billing_period_id"),
+            _format_text_claim(pool_type, nullable=True, field_name="pool_type", max_len=32),
+            _format_int_claim(limit, nullable=False, field_name="limit", minimum=MIN_DISCOVERY_LIMIT, maximum=MAX_DISCOVERY_LIMIT),
+            _format_int_claim(offset, nullable=False, field_name="offset", minimum=MIN_DISCOVERY_OFFSET, maximum=MAX_DISCOVERY_OFFSET),
+            str(exp_epoch),
+        ]
+        return self._sign_parts(key, parts)
+
+    def verify_account_discovery_claims(
+        self,
+        token: str,
+        *,
+        organization_id: uuid.UUID,
+        billing_period_id: uuid.UUID,
+        pool_type: str | None,
+        limit: int,
+        offset: int,
+    ) -> str:
+        """Verify an 11-claim `list_accounts` read token against expected discovery parameters."""
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or limit < MIN_DISCOVERY_LIMIT
+            or limit > MAX_DISCOVERY_LIMIT
+        ):
+            raise CreditLedgerValidationError(
+                f"limit must be within {MIN_DISCOVERY_LIMIT}..{MAX_DISCOVERY_LIMIT}."
+            )
+        if (
+            isinstance(offset, bool)
+            or not isinstance(offset, int)
+            or offset < MIN_DISCOVERY_OFFSET
+            or offset > MAX_DISCOVERY_OFFSET
+        ):
+            raise CreditLedgerValidationError(
+                f"offset must be within {MIN_DISCOVERY_OFFSET}..{MAX_DISCOVERY_OFFSET}."
+            )
+
+        key_id, p = self.verify_envelope(
+            token, expected_audience=AUDIENCE_READ, expected_operation="list_accounts"
+        )
+        _assert_uuid_claim_eq(p[4], organization_id, nullable=False, field_name="organization_id")
+        if p[5] != "-":
+            raise CreditLedgerAuthError("Auth claim mismatch for credit_account_id.")
+        _assert_uuid_claim_eq(p[6], billing_period_id, nullable=False, field_name="billing_period_id")
+        _assert_text_claim_eq(p[7], pool_type, nullable=True, field_name="pool_type")
+        _assert_int_claim_eq(p[8], limit, nullable=False, field_name="limit")
+        _assert_int_claim_eq(p[9], offset, nullable=False, field_name="offset")
+        return key_id
 
     def verify_envelope(
         self,

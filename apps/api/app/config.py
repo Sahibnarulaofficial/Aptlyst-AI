@@ -765,6 +765,15 @@ class Settings(BaseSettings):
     billing_health_reconciliation_backlog_age_seconds: int = Field(default=3600, ge=1)
     billing_health_repeated_lease_expiry_threshold: int = Field(default=2, ge=1)
 
+    # Credit Ledger Runtime & Role-Pool Configuration (Stage F.4.1, strictly disabled by default)
+    credit_ledger_enabled: bool = False
+    credit_ledger_runtime_database_url: SecretStr = Field(default=SecretStr(""))
+    credit_ledger_billing_database_url: SecretStr = Field(default=SecretStr(""))
+    credit_ledger_hmac_keyring_json: SecretStr = Field(default=SecretStr(""))
+    # Runtime integration feature flags (Stage F.4.5.1, strictly disabled by default)
+    session_accounting_enabled: bool = False
+    managed_gemini_runtime_enabled: bool = False
+
     # Operational Alert Delivery & Deduplication (Stage 2K-C, strictly opt-in)
     billing_health_alert_webhook_enabled: bool = False
     billing_health_alert_webhook_url: str = ""

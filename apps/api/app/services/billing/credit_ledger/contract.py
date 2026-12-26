@@ -35,7 +35,7 @@ ADMIN_OPERATIONS: frozenset[str] = frozenset(
     {"provision", "trial_grant", "renewal_grant", "expiry", "reversal"}
 )
 READ_OPERATIONS: frozenset[str] = frozenset(
-    {"list_ledger", "list_lifecycle"}
+    {"list_ledger", "list_lifecycle", "list_accounts"}
 )
 
 AUDIENCE_SEGMENT_COUNTS: dict[str, int] = {
@@ -66,6 +66,12 @@ MIN_PAGE_LIMIT: int = 1
 MAX_PAGE_LIMIT: int = 1000
 MIN_PAGE_OFFSET: int = 0
 MAX_PAGE_OFFSET: int = 100_000
+
+# Account discovery RPC pagination bounds (matches migration a0b1c2d3e4f9).
+MIN_DISCOVERY_LIMIT: int = 1
+MAX_DISCOVERY_LIMIT: int = 100
+MIN_DISCOVERY_OFFSET: int = 0
+MAX_DISCOVERY_OFFSET: int = 10_000
 
 # ---------------------------------------------------------------------------
 # Retry & idempotency contract (Stage 3C.1.2A.15)

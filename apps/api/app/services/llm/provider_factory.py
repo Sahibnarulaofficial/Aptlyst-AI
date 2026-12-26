@@ -30,6 +30,7 @@ from app.services.llm.base import BaseLLMProvider, LLMConfigurationError
 from app.services.llm.entitlements import (
     BYOKProviderConfig,
     InferenceEntitlementMode,
+    ManagedGeminiConfig,
     OrganizationEntitlement,
     SUPPORTED_BYOK_PROVIDERS,
     resolve_provider_for_entitlement,
@@ -82,6 +83,32 @@ def build_byok_provider(
         return AnthropicProvider(api_key=raw_key, model_name=clean_model, transport=transport)
 
     raise LLMConfigurationError(f"Unsupported BYOK provider '{norm_provider}'.")
+
+
+def build_managed_gemini_provider(
+    *,
+    api_key: SecretStr,
+    model_name: str,
+    thinking_level: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> GeminiProvider:
+    """Instantiate a managed Gemini adapter using Aptlyst-owned credentials.
+
+    Strictly isolated from customer BYOK credential lookup (`load_active_validated_byok_credential`).
+    Never caches credentials globally and never falls back to a customer key or Groq.
+    """
+    raw_key = api_key.get_secret_value().strip() if isinstance(api_key, SecretStr) else ""
+    if not raw_key:
+        raise LLMConfigurationError("Managed Gemini API key must be non-empty.")
+    clean_model = (model_name or "").strip()
+    if not clean_model:
+        raise LLMConfigurationError("Managed Gemini model_name must be non-empty.")
+    return GeminiProvider(
+        api_key=raw_key,
+        model_name=clean_model,
+        thinking_level=thinking_level,
+        transport=transport,
+    )
 
 
 async def load_active_validated_byok_credential(
@@ -159,6 +186,7 @@ async def resolve_authorized_llm_provider(
     model_name: str | None = None,
     expected_organization_id: uuid.UUID | None = None,
     kek_provider: KeyEncryptionKeyProvider | None = None,
+    managed_gemini_api_key: SecretStr | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> BaseLLMProvider:
     """Resolve and construct the exact LLM provider authorized by `entitlement`.
@@ -216,6 +244,35 @@ async def resolve_authorized_llm_provider(
         return resolve_provider_for_entitlement(
             entitlement,
             byok_provider_factory=_factory,
+        )
+
+    if entitlement.mode == InferenceEntitlementMode.PAID_MANAGED_GEMINI:
+        cfg = entitlement.managed_gemini_config
+        if cfg is None or not isinstance(cfg.model_name, str) or not cfg.model_name.strip():
+            raise LLMConfigurationError(
+                "Paid managed Gemini inference requires explicit model configuration."
+            )
+        if not isinstance(managed_gemini_api_key, SecretStr) or not managed_gemini_api_key.get_secret_value().strip():
+            raise LLMConfigurationError(
+                "Managed Gemini API key is not configured; failing closed."
+            )
+        effective_model = (model_name if model_name is not None else cfg.model_name).strip()
+        if not effective_model:
+            raise LLMConfigurationError(
+                "Managed Gemini model_name must be non-empty."
+            )
+
+        def _managed_factory(resolved_cfg: ManagedGeminiConfig) -> BaseLLMProvider:
+            return build_managed_gemini_provider(
+                api_key=managed_gemini_api_key,
+                model_name=effective_model,
+                thinking_level=resolved_cfg.thinking_level,
+                transport=transport,
+            )
+
+        return resolve_provider_for_entitlement(
+            entitlement,
+            managed_gemini_provider_factory=_managed_factory,
         )
 
     raise LLMConfigurationError("Unsupported entitlement mode; failing closed.")

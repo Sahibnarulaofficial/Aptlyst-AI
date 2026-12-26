@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 TRIAL_ALLOWED_PROVIDERS: frozenset[str] = frozenset({"groq"})
 SUPPORTED_BYOK_PROVIDERS: frozenset[str] = frozenset({"openai", "gemini", "claude"})
+MANAGED_GEMINI_ALLOWED_PROVIDERS: frozenset[str] = frozenset({"gemini"})
 AUTHORITATIVE_TRIAL_GROQ_MODEL: str = GROQ_GPT_OSS_120B_PRICING.model_name
 
 
@@ -39,6 +40,7 @@ class InferenceEntitlementMode(str, enum.Enum):
 
     TRIAL_GROQ = "TRIAL_GROQ"
     PAID_BYOK = "PAID_BYOK"
+    PAID_MANAGED_GEMINI = "PAID_MANAGED_GEMINI"
     BLOCKED = "BLOCKED"
 
 
@@ -65,6 +67,8 @@ class EntitlementBlockReason(str, enum.Enum):
     GRACE_PERIOD_EXPIRED = "GRACE_PERIOD_EXPIRED"
     UNKNOWN_SUBSCRIPTION_STATE = "UNKNOWN_SUBSCRIPTION_STATE"
     BYOK_PROVIDER_NOT_CONFIGURED = "BYOK_PROVIDER_NOT_CONFIGURED"
+    MANAGED_GEMINI_NOT_CONFIGURED = "MANAGED_GEMINI_NOT_CONFIGURED"
+    MANAGED_CREDITS_EXHAUSTED = "MANAGED_CREDITS_EXHAUSTED"
     UNSUPPORTED_PROVIDER = "UNSUPPORTED_PROVIDER"
     ENVIRONMENT_PROVENANCE_INVALID = "ENVIRONMENT_PROVENANCE_INVALID"
     RECONCILIATION_REQUIRED = "RECONCILIATION_REQUIRED"
@@ -80,6 +84,14 @@ class BYOKProviderConfig:
 
 
 @dataclass(frozen=True)
+class ManagedGeminiConfig:
+    """Explicit server-derived configuration for paid managed Gemini inference."""
+
+    model_name: str
+    thinking_level: str | None = None
+
+
+@dataclass(frozen=True)
 class OrganizationEntitlement:
     """Authoritative server-side LLM entitlement decision for an organization."""
 
@@ -91,6 +103,7 @@ class OrganizationEntitlement:
     is_trial: bool = False
     is_paid: bool = False
     byok_config: BYOKProviderConfig | None = None
+    managed_gemini_config: ManagedGeminiConfig | None = None
 
     @property
     def is_allowed(self) -> bool:
@@ -131,6 +144,8 @@ async def resolve_organization_llm_entitlement(
     trial_credit_status: TrialCreditStatus | None = None,
     byok_config: BYOKProviderConfig | None = None,
     requested_provider: str | None = None,
+    prefer_managed_gemini: bool = False,
+    managed_gemini_config: ManagedGeminiConfig | None = None,
     now: datetime | None = None,
 ) -> OrganizationEntitlement:
     """Resolve permitted LLM inference mode from trusted server-side state.
@@ -286,6 +301,60 @@ async def resolve_organization_llm_entitlement(
                     is_paid=True,
                 )
 
+        if prefer_managed_gemini:
+            sub_tier = (sub.plan_tier or "").strip().lower()
+            if not sub_tier or sub_tier == "free":
+                return _blocked(
+                    organization_id,
+                    EntitlementBlockReason.SUBSCRIPTION_INACTIVE,
+                    "Paid managed Gemini inference requires an active paid subscription tier.",
+                    is_paid=True,
+                )
+            if period.period_end is None or current_time >= _ensure_utc(period.period_end):
+                return _blocked(
+                    organization_id,
+                    EntitlementBlockReason.SUBSCRIPTION_INACTIVE,
+                    "Organization billing period has expired.",
+                    is_paid=True,
+                )
+            if sub.status == SubscriptionStatus.active and (
+                sub.current_period_end is None
+                or current_time >= _ensure_utc(sub.current_period_end)
+            ):
+                return _blocked(
+                    organization_id,
+                    EntitlementBlockReason.SUBSCRIPTION_INACTIVE,
+                    "Paid subscription period has expired.",
+                    is_paid=True,
+                )
+            if requested_provider is not None:
+                req_p = requested_provider.strip().lower()
+                if req_p not in MANAGED_GEMINI_ALLOWED_PROVIDERS:
+                    return _blocked(
+                        organization_id,
+                        EntitlementBlockReason.UNSUPPORTED_PROVIDER,
+                        f"Provider '{req_p}' is not permitted for paid managed Gemini inference.",
+                        is_paid=True,
+                    )
+            if (
+                managed_gemini_config is None
+                or not isinstance(managed_gemini_config.model_name, str)
+                or not managed_gemini_config.model_name.strip()
+            ):
+                return _blocked(
+                    organization_id,
+                    EntitlementBlockReason.MANAGED_GEMINI_NOT_CONFIGURED,
+                    "Paid managed Gemini inference is not configured for this chatbot.",
+                    is_paid=True,
+                )
+            return OrganizationEntitlement(
+                mode=InferenceEntitlementMode.PAID_MANAGED_GEMINI,
+                organization_id=organization_id,
+                permitted_providers=MANAGED_GEMINI_ALLOWED_PROVIDERS,
+                is_paid=True,
+                managed_gemini_config=managed_gemini_config,
+            )
+
         if requested_provider is not None:
             req_p = requested_provider.strip().lower()
             if req_p not in SUPPORTED_BYOK_PROVIDERS:
@@ -404,6 +473,7 @@ def resolve_provider_for_entitlement(
     entitlement: OrganizationEntitlement,
     *,
     byok_provider_factory: Callable[[BYOKProviderConfig], BaseLLMProvider] | None = None,
+    managed_gemini_provider_factory: Callable[[ManagedGeminiConfig], BaseLLMProvider] | None = None,
 ) -> BaseLLMProvider:
     """Instantiate a permitted provider solely from a verified OrganizationEntitlement.
 
@@ -443,6 +513,23 @@ def resolve_provider_for_entitlement(
         if resolved.provider_name not in SUPPORTED_BYOK_PROVIDERS:
             raise LLMConfigurationError(
                 f"Resolved BYOK provider '{resolved.provider_name}' is not permitted for paid accounts."
+            )
+        return resolved
+
+    if entitlement.mode == InferenceEntitlementMode.PAID_MANAGED_GEMINI:
+        cfg = entitlement.managed_gemini_config
+        if cfg is None or not isinstance(cfg.model_name, str) or not cfg.model_name.strip():
+            raise LLMConfigurationError(
+                "Paid managed Gemini inference requires explicit model configuration."
+            )
+        if managed_gemini_provider_factory is None:
+            raise LLMConfigurationError(
+                "Managed Gemini provider factory is not configured."
+            )
+        resolved = managed_gemini_provider_factory(cfg)
+        if resolved.provider_name not in MANAGED_GEMINI_ALLOWED_PROVIDERS:
+            raise LLMConfigurationError(
+                f"Resolved managed provider '{resolved.provider_name}' is not permitted for PAID_MANAGED_GEMINI."
             )
         return resolved
 

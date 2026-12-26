@@ -43,10 +43,14 @@ from app.services.billing.credit_ledger.contract import (
     CreditLedgerUniqueViolationError,
     CreditLedgerValidationError,
     IDEMPOTENCY_SNAPSHOT_RETRY_MARKER,
+    MAX_DISCOVERY_LIMIT,
+    MAX_DISCOVERY_OFFSET,
     MAX_PAGE_LIMIT,
     MAX_PAGE_OFFSET,
     MAX_RETRY_ATTEMPTS,
     MAX_RETRY_DELAY_MS,
+    MIN_DISCOVERY_LIMIT,
+    MIN_DISCOVERY_OFFSET,
     MIN_PAGE_LIMIT,
     MIN_PAGE_OFFSET,
     RETRYABLE_SQLSTATES,
@@ -634,4 +638,89 @@ class CreditLedgerRPCClient:
             fn_name="list_credit_lifecycle_events",
             model_cls=CreditLifecycleEventRecord,
             **kwargs,
+        )
+
+    async def list_credit_accounts(
+        self,
+        *,
+        tenant: VerifiedTenantContext,
+        billing_period_id: uuid.UUID,
+        pool_type: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        ttl_seconds: int | None = None,
+    ) -> list[CreditAccountRecord]:
+        """Discover credit accounts for `(tenant.organization_id, billing_period_id)`."""
+        if not isinstance(billing_period_id, uuid.UUID):
+            raise CreditLedgerValidationError(
+                "billing_period_id must be a UUID.",
+                request_id=tenant.request_id,
+            )
+        if pool_type is not None and (not isinstance(pool_type, str) or not pool_type.strip()):
+            raise CreditLedgerValidationError(
+                "pool_type must be a non-empty string when provided.",
+                request_id=tenant.request_id,
+            )
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or limit < MIN_DISCOVERY_LIMIT
+            or limit > MAX_DISCOVERY_LIMIT
+        ):
+            raise CreditLedgerValidationError(
+                f"limit must be within {MIN_DISCOVERY_LIMIT}..{MAX_DISCOVERY_LIMIT}.",
+                request_id=tenant.request_id,
+            )
+        if (
+            isinstance(offset, bool)
+            or not isinstance(offset, int)
+            or offset < MIN_DISCOVERY_OFFSET
+            or offset > MAX_DISCOVERY_OFFSET
+        ):
+            raise CreditLedgerValidationError(
+                f"offset must be within {MIN_DISCOVERY_OFFSET}..{MAX_DISCOVERY_OFFSET}.",
+                request_id=tenant.request_id,
+            )
+
+        async def _run(session: AsyncSession) -> list[CreditAccountRecord]:
+            token = self._signer.sign_account_discovery_token(
+                tenant=tenant,
+                billing_period_id=billing_period_id,
+                pool_type=pool_type,
+                limit=limit,
+                offset=offset,
+                ttl_seconds=ttl_seconds,
+            )
+            logger.debug(
+                "credit_ledger.rpc op=list_credit_accounts token=%s org=%s request_id=%s",
+                redact_token(token),
+                tenant.organization_id,
+                tenant.request_id,
+            )
+            res = await session.execute(
+                text(
+                    "SELECT * FROM billing_ledger.list_credit_accounts("
+                    ":p_organization_id, :p_billing_period_id, :p_pool_type, "
+                    ":p_limit, :p_offset, :p_auth_token)"
+                ),
+                {
+                    "p_organization_id": tenant.organization_id,
+                    "p_billing_period_id": billing_period_id,
+                    "p_pool_type": pool_type,
+                    "p_limit": limit,
+                    "p_offset": offset,
+                    "p_auth_token": token,
+                },
+            )
+            return [
+                _validate_row(r, CreditAccountRecord, request_id=tenant.request_id)
+                for r in res.mappings().all()
+            ]
+
+        return await self._execute_with_retry(
+            scope="read",
+            factory=self._read_session_factory,
+            op_name="list_credit_accounts",
+            request_id=tenant.request_id,
+            fn=_run,
         )
