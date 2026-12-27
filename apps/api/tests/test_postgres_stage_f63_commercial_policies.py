@@ -477,12 +477,15 @@ async def test_pg16_f63_reversals_sessions_plans_refunds_and_disputes() -> None:
             reason="closed_refund_seed",
             actor_user_id=actor_id,
         )
-        async with factory() as s:
-            await s.execute(
-                text("UPDATE credit_accounts SET status = 'closed' WHERE id = :id"),
-                {"id": closed_acct.id},
-            )
-            await s.commit()
+        # Close account through real expire_credit_account RPC (enforces ck_credit_accounts_non_active_zero_available)
+        await client.expire_credit_account(
+            tenant=tenant,
+            credit_account_id=closed_acct.id,
+            billing_period_id=closed_bp_id,
+            pool_type="purchased",
+            idempotency_key=f"exp_closed_{tag}",
+            actor_user_id=actor_id,
+        )
 
         closed_rev = await client.apply_credit_reversal(
             tenant=tenant,
