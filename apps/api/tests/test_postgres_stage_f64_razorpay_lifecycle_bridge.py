@@ -160,7 +160,7 @@ async def test_pg16_f64_razorpay_bridge_queue_idempotency_conflict_and_dispute()
                 )
                 assert r3.action == "conflict"
 
-            # Refund event durably staged & deferred (never auto-applied)
+            # Refund event without persisted payment -> staged as unassociated reconciliation
             raw_ref = json.dumps(
                 {
                     "entity": "event",
@@ -181,7 +181,7 @@ async def test_pg16_f64_razorpay_bridge_queue_idempotency_conflict_and_dispute()
                     actor_user_id=actor_id,
                     sku_catalog=catalog,
                 )
-                assert rr.action == "deferred_requires_support_approval"
+                assert rr.action == "deferred_unassociated_reconciliation"
                 assert rr.webhook_staged is True
 
             async with factory() as s:
@@ -196,6 +196,29 @@ async def test_pg16_f64_razorpay_bridge_queue_idempotency_conflict_and_dispute()
                 )
                 assert rr_dup.action == "replayed"
                 assert rr_dup.webhook_duplicate is True
+
+            # Conflicting refund payload under same event ID -> conflict (never alters existing row)
+            raw_ref_conflict = json.dumps(
+                {
+                    "entity": "event",
+                    "account_id": "default",
+                    "event": "refund.processed",
+                    "contains": ["refund"],
+                    "created_at": int(now.timestamp()),
+                    "payload": {"refund": {"entity": {"id": f"rfnd_{tag}", "amount": 1111}}},
+                }
+            ).encode("utf-8")
+            async with factory() as s:
+                rr_conf = await bridge_verified_razorpay_webhook(
+                    s,
+                    raw_payload=raw_ref_conflict,
+                    sig_header="ok",
+                    event_id_header=f"evt_ref_{tag}",
+                    environment="test",
+                    actor_user_id=actor_id,
+                    sku_catalog=catalog,
+                )
+                assert rr_conf.action == "conflict"
 
             raw_disp = json.dumps(
                 {

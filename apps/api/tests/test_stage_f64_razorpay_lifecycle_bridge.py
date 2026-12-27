@@ -78,6 +78,9 @@ def _make_payload(event: str, *, event_id: str = "evt_test_1", extra_payload: di
 def _scalar_result(val: object) -> MagicMock:
     res = MagicMock()
     res.scalar_one_or_none.return_value = val
+    scalars = MagicMock()
+    scalars.all.return_value = val if isinstance(val, list) else ([] if val is None else [val])
+    res.scalars.return_value = scalars
     return res
 
 
@@ -137,7 +140,7 @@ async def test_bridge_rejects_uncaptured_amount_currency_and_sku_mismatch() -> N
         raw_auth = _make_payload(
             "subscription.activated",
             extra_payload={
-                "subscription": {"entity": {"plan_id": "plan_test_starter"}},
+                "subscription": {"entity": {"id": "sub_rzp_test_1", "plan_id": "plan_test_starter"}},
                 "payment": {"entity": {"id": "pay_1", "status": "authorized", "amount": 9900, "currency": "INR"}},
             },
         )
@@ -158,7 +161,7 @@ async def test_bridge_rejects_uncaptured_amount_currency_and_sku_mismatch() -> N
         raw_amt = _make_payload(
             "subscription.charged",
             extra_payload={
-                "subscription": {"entity": {"plan_id": "plan_test_starter"}},
+                "subscription": {"entity": {"id": "sub_rzp_test_1", "plan_id": "plan_test_starter"}},
                 "payment": {"entity": {"id": "pay_2", "status": "captured", "amount": 100, "currency": "INR"}},
             },
         )
@@ -179,7 +182,7 @@ async def test_bridge_rejects_uncaptured_amount_currency_and_sku_mismatch() -> N
         raw_cur = _make_payload(
             "subscription.charged",
             extra_payload={
-                "subscription": {"entity": {"plan_id": "plan_test_starter"}},
+                "subscription": {"entity": {"id": "sub_rzp_test_1", "plan_id": "plan_test_starter"}},
                 "payment": {"entity": {"id": "pay_3", "status": "captured", "amount": 9900, "currency": "USD"}},
             },
         )
@@ -200,7 +203,7 @@ async def test_bridge_rejects_uncaptured_amount_currency_and_sku_mismatch() -> N
         raw_sku = _make_payload(
             "order.paid",
             extra_payload={
-                "payment": {"entity": {"id": "pay_4", "status": "captured", "amount": 5000, "currency": "INR", "notes": {"sku_code": "unknown"}}},
+                "payment": {"entity": {"id": "pay_4", "subscription_id": "sub_rzp_test_1", "status": "captured", "amount": 5000, "currency": "INR", "notes": {"sku_code": "unknown"}}},
             },
         )
         with pytest.raises(RazorpayBridgeValidationError, match="Unconfigured"):
@@ -249,7 +252,7 @@ async def test_bridge_maps_activation_topup_pack_refund_and_replay() -> None:
             "subscription.activated",
             event_id="evt_act_1",
             extra_payload={
-                "subscription": {"entity": {"plan_id": "plan_test_starter"}},
+                "subscription": {"entity": {"id": "sub_rzp_test_1", "plan_id": "plan_test_starter"}},
                 "payment": {"entity": {"id": "pay_act_1", "status": "captured", "amount": 9900, "currency": "INR"}},
             },
         )
@@ -285,7 +288,7 @@ async def test_bridge_maps_activation_topup_pack_refund_and_replay() -> None:
             "order.paid",
             event_id="evt_topup_1",
             extra_payload={
-                "payment": {"entity": {"id": "pay_topup_1", "status": "captured", "amount": 5000, "currency": "INR", "notes": {"sku_code": "sku_test_topup"}}},
+                "payment": {"entity": {"id": "pay_topup_1", "subscription_id": "sub_rzp_test_1", "status": "captured", "amount": 5000, "currency": "INR", "notes": {"sku_code": "sku_test_topup"}}},
             },
         )
         r3 = await bridge_verified_razorpay_webhook(
@@ -307,7 +310,7 @@ async def test_bridge_maps_activation_topup_pack_refund_and_replay() -> None:
             "order.paid",
             event_id="evt_pack_1",
             extra_payload={
-                "payment": {"entity": {"id": "pay_pack_1", "status": "captured", "amount": 4000, "currency": "INR", "notes": {"sku_code": "sku_test_pack"}}},
+                "payment": {"entity": {"id": "pay_pack_1", "subscription_id": "sub_rzp_test_1", "status": "captured", "amount": 4000, "currency": "INR", "notes": {"sku_code": "sku_test_pack"}}},
             },
         )
         r4 = await bridge_verified_razorpay_webhook(
@@ -324,10 +327,12 @@ async def test_bridge_maps_activation_topup_pack_refund_and_replay() -> None:
         assert r4.action == "enqueued"
         assert mock_reg.await_args_list[3].kwargs["event"].event_type.value == "session_pack_purchased"
 
-        # 5. Refund event NEVER auto-applies
+        # 5. Refund event without resolvable payment is staged as unassociated reconciliation
         raw_ref = _make_payload("refund.processed", event_id="evt_ref_1")
+        ref_db = AsyncMock()
+        ref_db.execute = AsyncMock(return_value=_scalar_result(None))
         r5 = await bridge_verified_razorpay_webhook(
-            AsyncMock(),
+            ref_db,
             raw_payload=raw_ref,
             sig_header="ok",
             environment="test",
@@ -337,7 +342,7 @@ async def test_bridge_maps_activation_topup_pack_refund_and_replay() -> None:
             actor_user_id=actor_id,
             sku_catalog=_TEST_CATALOG,
         )
-        assert r5.action == "deferred_requires_support_approval"
+        assert r5.action == "deferred_unassociated_reconciliation"
         assert r5.webhook_staged is True
         assert mock_ingest.await_count == 5
         assert mock_reg.await_count == 4
@@ -365,9 +370,15 @@ async def test_bridge_rejects_unmatched_tenant_and_non_test_subscription() -> No
             )
 
         with pytest.raises(RazorpayBridgeEnvironmentError):
+            db_live = _db_with_sub_and_period(org_id, sub_id, bp_id, env="live")
+            raw_live = _make_payload(
+                "payment.failed",
+                event_id="evt_fail_live",
+                extra_payload={"subscription": {"entity": {"id": "sub_live_1"}}},
+            )
             await bridge_verified_razorpay_webhook(
-                _db_with_sub_and_period(org_id, sub_id, bp_id, env="live"),
-                raw_payload=raw,
+                db_live,
+                raw_payload=raw_live,
                 sig_header="ok",
                 environment="test",
                 organization_id=org_id,

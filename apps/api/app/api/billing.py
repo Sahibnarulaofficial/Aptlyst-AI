@@ -75,6 +75,7 @@ from app.services.billing.razorpay.client import (
 )
 from app.services.billing.razorpay.webhook_ingress import (
     RazorpayWebhookMerchantMismatchError,
+    RazorpayWebhookPayloadConflictError,
     RazorpayWebhookPayloadMalformedError,
     RazorpayWebhookPayloadTooLargeError,
     RazorpayWebhookPersistenceError,
@@ -1452,6 +1453,11 @@ async def handle_razorpay_webhook(
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Razorpay webhook configuration unavailable",
+        )
+    except RazorpayWebhookPayloadConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
         )
     except (RazorpayWebhookPersistenceError, IntegrityError):
         raise HTTPException(

@@ -63,6 +63,20 @@ class RazorpayWebhookPayloadTooLargeError(RazorpayWebhookError):
     """Raised when the incoming webhook request payload exceeds 64 KB."""
 
 
+class RazorpayWebhookPayloadConflictError(RazorpayWebhookError):
+    """Raised when an existing event ID is re-delivered with a different payload."""
+
+
+def _canonical_payload_digest(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 class RazorpayWebhookSignatureVerificationError(RazorpayWebhookError, ValueError):
     """Raised when the Razorpay webhook signature is missing, malformed, or invalid."""
 
@@ -339,6 +353,15 @@ async def ingest_razorpay_webhook_event(
     res = await db.execute(stmt)
     existing = res.scalar_one_or_none()
     if existing is not None:
+        if _canonical_payload_digest(existing.payload or {}) != _canonical_payload_digest(payload):
+            logger.warning(
+                "Conflicting Razorpay webhook payload for existing event id=%s (status=%s). Preserving existing record.",
+                event_id,
+                existing.status.value,
+            )
+            raise RazorpayWebhookPayloadConflictError(
+                f"Conflicting payload received for existing Razorpay event '{event_id}'."
+            )
         logger.info(
             "Duplicate Razorpay webhook event received (id=%s, type=%s, status=%s). Preserving existing state.",
             event_id,
@@ -379,6 +402,10 @@ async def ingest_razorpay_webhook_event(
         res_dup = await db.execute(stmt)
         existing_dup = res_dup.scalar_one_or_none()
         if existing_dup is not None:
+            if _canonical_payload_digest(existing_dup.payload or {}) != _canonical_payload_digest(payload):
+                raise RazorpayWebhookPayloadConflictError(
+                    f"Conflicting payload received for existing Razorpay event '{event_id}'."
+                )
             logger.info(
                 "Concurrent duplicate Razorpay webhook event resolved (id=%s, type=%s, status=%s)",
                 event_id,

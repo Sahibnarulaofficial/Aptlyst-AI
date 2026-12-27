@@ -42,6 +42,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models.billing import OrganizationBillingPeriod
 from app.models.commercial_lifecycle import BillingDispute
+from app.models.payment import BillingPayment
 from app.models.subscription import Subscription
 from app.services.billing.event_queue_service import (
     EventRegistrationResult,
@@ -52,6 +53,7 @@ from app.services.billing.lifecycle_service import (
     InternalBillingEventType,
 )
 from app.services.billing.razorpay.webhook_ingress import (
+    RazorpayWebhookPayloadConflictError,
     extract_razorpay_event_id,
     ingest_razorpay_webhook_event,
     parse_and_validate_razorpay_envelope,
@@ -120,6 +122,7 @@ class BridgeResult:
         "dispute_opened",
         "dispute_resolved",
         "deferred_requires_support_approval",
+        "deferred_unassociated_reconciliation",
         "unsupported_ignored",
     ]
     razorpay_event: str
@@ -235,20 +238,10 @@ async def _resolve_provenance(
         if subscription_id is not None and sub.id != subscription_id:
             raise RazorpayBridgeTenantError("Caller subscription_id does not match resolved subscription.")
     else:
-        if organization_id is None or subscription_id is None:
-            raise RazorpayBridgeTenantError(
-                "Missing provider_subscription_id in payload; cannot resolve ownership."
-            )
-        sub = (
-            await db.execute(
-                select(Subscription).where(
-                    Subscription.id == subscription_id,
-                    Subscription.organization_id == organization_id,
-                )
-            )
-        ).scalar_one_or_none()
-        if sub is None or sub.organization_id != organization_id:
-            raise RazorpayBridgeTenantError("Subscription not found for verified organization.")
+        # Stage F.6.4.2: NEVER trust caller-supplied organization/subscription IDs as proof of ownership.
+        raise RazorpayBridgeTenantError(
+            "Missing authoritative provider_subscription_id in signed payload; failing closed."
+        )
 
     sub_env = (getattr(sub, "environment", "") or "").strip().lower()
     if sub_env != "test":
@@ -325,27 +318,65 @@ async def bridge_verified_razorpay_webhook(
     rzp_event_id = extract_razorpay_event_id(raw_payload, envelope, event_id_header)
     effective_at = _parse_utc_epoch(envelope.get("created_at"))
 
-    # 3. Refunds: durably stage in billing_webhook_events FIRST, then defer for support approval.
+    # 3. Refunds: durably stage in billing_webhook_events FIRST, resolve payment provenance,
+    #    and ALWAYS defer execution until explicit trusted support approval.
     if event_name in ("refund.created", "refund.processed", "refund.failed"):
-        _, is_new = await ingest_razorpay_webhook_event(
-            db,
-            event_id=rzp_event_id,
-            event_type=event_name,
-            payload=envelope,
-            merchant_account_id=merchant_account_id,
-            environment="test",
-        )
+        try:
+            _, is_new = await ingest_razorpay_webhook_event(
+                db,
+                event_id=rzp_event_id,
+                event_type=event_name,
+                payload=envelope,
+                merchant_account_id=merchant_account_id,
+                environment="test",
+            )
+        except RazorpayWebhookPayloadConflictError as exc:
+            return BridgeResult(
+                action="conflict",
+                razorpay_event=event_name,
+                event_id=rzp_event_id,
+                webhook_staged=True,
+                detail=str(exc),
+            )
+        refund_ent = ((envelope.get("payload") or {}).get("refund") or {}).get("entity") or {}
+        payment_ent = ((envelope.get("payload") or {}).get("payment") or {}).get("entity") or {}
+        ref_payment_id = str(refund_ent.get("payment_id") or payment_ent.get("id") or "").strip()
+        resolved_payment = None
+        if ref_payment_id:
+            resolved_payment = (
+                await db.execute(
+                    select(BillingPayment).where(
+                        BillingPayment.provider == "razorpay",
+                        BillingPayment.environment == "test",
+                        BillingPayment.provider_payment_id == ref_payment_id,
+                    )
+                )
+            ).scalar_one_or_none()
+        if not is_new:
+            return BridgeResult(
+                action="replayed",
+                razorpay_event=event_name,
+                event_id=rzp_event_id,
+                webhook_staged=True,
+                webhook_duplicate=True,
+                detail="Duplicate refund webhook delivery; already staged for support review.",
+            )
+        if resolved_payment is None:
+            return BridgeResult(
+                action="deferred_unassociated_reconciliation",
+                razorpay_event=event_name,
+                event_id=rzp_event_id,
+                webhook_staged=True,
+                webhook_duplicate=False,
+                detail="Refund staged as unassociated event pending payment reconciliation; no entitlement changed.",
+            )
         return BridgeResult(
-            action="deferred_requires_support_approval" if is_new else "replayed",
+            action="deferred_requires_support_approval",
             razorpay_event=event_name,
             event_id=rzp_event_id,
             webhook_staged=True,
-            webhook_duplicate=not is_new,
-            detail=(
-                "Verified refund event durably staged; support approval is required before entitlement changes."
-                if is_new
-                else "Duplicate refund webhook delivery; already staged for support review."
-            ),
+            webhook_duplicate=False,
+            detail="Verified refund event durably staged with resolved payment provenance; support approval required.",
         )
 
     # 4. Resolve authoritative persisted test-mode subscription & billing period.
