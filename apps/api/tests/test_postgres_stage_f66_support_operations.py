@@ -288,3 +288,150 @@ async def test_pg16_f66_support_operator_auth_approval_dispute_and_append_only_a
                     ).scalar_one() is False
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_pg16_f661_legacy_create_support_refund_approval_cannot_bypass_persisted_auth() -> None:
+    """Stage F.6.6.1 regression: caller-constructed VerifiedSupportApproverContext
+    cannot bypass persisted support_operators verification via create_support_refund_approval().
+    """
+    from app.services.billing.refunds_and_disputes import (
+        VerifiedSupportApproverContext,
+        create_support_refund_approval,
+    )
+
+    engine = create_async_engine(POSTGRES_TEST_URL, future=True)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    tag = uuid.uuid4().hex[:8]
+    now = datetime.now(timezone.utc)
+
+    org_id, sub_id = uuid.uuid4(), uuid.uuid4()
+    billing_op_id = uuid.uuid4()
+    revoked_id = uuid.uuid4()
+    worker_id = uuid.uuid4()
+    member_id = uuid.uuid4()
+    unregistered_id = uuid.uuid4()
+
+    try:
+        async with factory() as s:
+            s.add_all(
+                [
+                    Organization(id=org_id, name=f"F661 Org {tag}"),
+                    SupportOperator(
+                        user_id=billing_op_id,
+                        role="billing_operator",
+                        status="active",
+                        description=f"F661 billing op {tag}",
+                        created_by="pg16_test_fixture",
+                    ),
+                    SupportOperator(
+                        user_id=revoked_id,
+                        role="support_admin",
+                        status="revoked",
+                        description=f"F661 revoked {tag}",
+                        created_by="pg16_test_fixture",
+                        revoked_at=now,
+                        revoked_by="pg16_test_fixture",
+                        revocation_reason="revoked_test",
+                    ),
+                    SystemBillingPrincipal(
+                        id=worker_id,
+                        principal_type="razorpay_test_bridge_worker",
+                        designated_role="razorpay_test_bridge_worker",
+                        environment="test",
+                        status="active",
+                        description=f"F661 worker {tag}",
+                        created_by="pg16_test_fixture",
+                    ),
+                ]
+            )
+            await s.flush()
+            s.add(
+                OrganizationMember(
+                    organization_id=org_id,
+                    user_id=member_id,
+                    role=MemberRole.owner,
+                )
+            )
+            s.add(
+                Subscription(
+                    id=sub_id,
+                    organization_id=org_id,
+                    provider="razorpay",
+                    provider_customer_id=f"cust_f661_{tag}",
+                    provider_subscription_id=f"sub_f661_{tag}",
+                    provider_plan_id="plan_test_starter",
+                    merchant_account_id=f"acc_f661_{tag}",
+                    environment="test",
+                    plan_tier="starter",
+                    status=SubscriptionStatus.active,
+                    current_period_start=now - timedelta(days=1),
+                    current_period_end=now + timedelta(days=29),
+                )
+            )
+            await s.commit()
+
+        # Forged/unregistered, revoked, worker principal, org member, and role-escalated contexts
+        # MUST all fail closed with ZERO approvals or audit rows written.
+        forged_cases = [
+            ("unregistered", VerifiedSupportApproverContext(user_id=unregistered_id, role="support_admin")),
+            ("revoked", VerifiedSupportApproverContext(user_id=revoked_id, role="support_admin")),
+            ("worker", VerifiedSupportApproverContext(user_id=worker_id, role="support_admin")),
+            ("org_member", VerifiedSupportApproverContext(user_id=member_id, role="support_admin")),
+            ("role_escalation", VerifiedSupportApproverContext(user_id=billing_op_id, role="support_admin")),
+        ]
+        async with factory() as s:
+            for label, forged in forged_cases:
+                with pytest.raises(RefundAuthorizationError):
+                    await create_support_refund_approval(
+                        s,
+                        organization_id=org_id,
+                        refund_scope="subscription",
+                        target_id=sub_id,
+                        requested_amount=9900,
+                        approved_amount=9900,
+                        reason=f"forged_{label}",
+                        approver=forged,
+                        idempotency_key=f"f661_forged_{label}_{tag}",
+                    )
+            assert (
+                await s.execute(
+                    text("SELECT count(*) FROM billing_refund_approvals WHERE organization_id = :org"),
+                    {"org": org_id},
+                )
+            ).scalar_one() == 0
+            assert (
+                await s.execute(
+                    text("SELECT count(*) FROM support_billing_audit_logs WHERE organization_id = :org"),
+                    {"org": org_id},
+                )
+            ).scalar_one() == 0
+
+            # Genuine persisted billing_operator claiming its actual role succeeds + writes audit log.
+            valid_ctx = VerifiedSupportApproverContext(user_id=billing_op_id, role="billing_operator")
+            approval = await create_support_refund_approval(
+                s,
+                organization_id=org_id,
+                refund_scope="subscription",
+                target_id=sub_id,
+                requested_amount=9900,
+                approved_amount=9900,
+                reason="legitimate_operator_approval",
+                approver=valid_ctx,
+                idempotency_key=f"f661_valid_{tag}",
+            )
+            assert approval.approved_by_user_id == billing_op_id
+            assert (
+                await s.execute(
+                    text("SELECT count(*) FROM billing_refund_approvals WHERE organization_id = :org"),
+                    {"org": org_id},
+                )
+            ).scalar_one() == 1
+            assert (
+                await s.execute(
+                    text("SELECT count(*) FROM support_billing_audit_logs WHERE organization_id = :org"),
+                    {"org": org_id},
+                )
+            ).scalar_one() == 1
+    finally:
+        await engine.dispose()

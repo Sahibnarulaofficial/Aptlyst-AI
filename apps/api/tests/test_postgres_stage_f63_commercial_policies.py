@@ -115,8 +115,19 @@ async def test_pg16_f63_reversals_sessions_plans_refunds_and_disputes() -> None:
                     ),
                     {"k": kid, "a": aud, "s": sec, "nb": now - timedelta(hours=1)},
                 )
+            from app.models.commercial_lifecycle import SupportOperator
+
             s.add(Organization(id=org_id, name=f"F63 Org {tag}"))
             s.add(Organization(id=other_org_id, name=f"F63 Other {tag}"))
+            s.add(
+                SupportOperator(
+                    user_id=actor_id,
+                    role="support_admin",
+                    status="active",
+                    description=f"F63 PG16 support operator {tag}",
+                    created_by="pg16_test_fixture",
+                )
+            )
             await s.flush()
             s.add(
                 Subscription(

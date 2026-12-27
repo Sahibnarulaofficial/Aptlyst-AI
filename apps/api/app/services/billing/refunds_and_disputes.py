@@ -226,11 +226,14 @@ async def create_support_refund_approval_verified(
     reason: str,
     actor_user_id: uuid.UUID,
     idempotency_key: str,
+    required_roles: tuple[str, ...] = ("support_admin", "billing_operator"),
 ) -> BillingRefundApproval:
     """Create a refund approval ONLY after verifying persisted `support_operators` authority
     and atomically writing an append-only `support_billing_audit_logs` entry.
     """
-    verified_actor = await verify_support_operator(db, actor_user_id)
+    verified_actor = await verify_support_operator(
+        db, actor_user_id, required_roles=required_roles
+    )
     clean_reason = _require_non_empty(reason, "reason")
     clean_idem = _require_non_empty(idempotency_key, "idempotency_key")
     if refund_scope not in ("subscription", "purchased_credits", "session_pack"):
@@ -358,57 +361,29 @@ async def create_support_refund_approval(
     approver: VerifiedSupportApproverContext,
     idempotency_key: str,
 ) -> BillingRefundApproval:
-    """Persist explicit support-approval provenance for a genuine refund request.
+    """Backward-compatible safe wrapper that NEVER trusts a caller-constructed context.
 
-    Requires a server-verified `VerifiedSupportApproverContext` — ordinary
-    organization members and raw caller-supplied UUIDs are rejected.
+    Delegates unconditionally to `create_support_refund_approval_verified(...)`,
+    which re-verifies the operator's persisted identity, active status, and claimed
+    role against `public.support_operators` (and rejects worker principals) before
+    writing the approval and atomic append-only audit log entry.
     """
     if not isinstance(approver, VerifiedSupportApproverContext):
         raise RefundAuthorizationError(
             "VerifiedSupportApproverContext is required; raw approver IDs are not accepted."
         )
-    clean_reason = _require_non_empty(reason, "reason")
-    clean_idem = _require_non_empty(idempotency_key, "idempotency_key")
-    if refund_scope not in ("subscription", "purchased_credits", "session_pack"):
-        raise BillingLifecycleValidationError(f"Unsupported refund_scope '{refund_scope}'.")
-    if approved_amount < 0 or requested_amount < 0 or approved_amount > requested_amount:
-        raise BillingLifecycleValidationError("Invalid refund approval amounts.")
-
-    existing = (
-        await db.execute(
-            select(BillingRefundApproval).where(
-                BillingRefundApproval.organization_id == organization_id,
-                BillingRefundApproval.idempotency_key == clean_idem,
-            )
-        )
-    ).scalar_one_or_none()
-    if existing is not None:
-        if (
-            existing.refund_scope != refund_scope
-            or existing.target_id != target_id
-            or existing.approved_amount != approved_amount
-        ):
-            raise RefundEligibilityError(
-                "Refund approval idempotency_key conflict with existing approval."
-            )
-        return existing
-
-    approval = BillingRefundApproval(
-        id=uuid.uuid4(),
+    return await create_support_refund_approval_verified(
+        db,
         organization_id=organization_id,
         refund_scope=refund_scope,
         target_id=target_id,
         requested_amount=requested_amount,
         approved_amount=approved_amount,
-        reason=clean_reason,
-        approved_by_user_id=approver.user_id,
-        idempotency_key=clean_idem,
-        status="approved",
+        reason=reason,
+        actor_user_id=approver.user_id,
+        idempotency_key=idempotency_key,
+        required_roles=(approver.role,),
     )
-    db.add(approval)
-    await db.commit()
-    await db.refresh(approval)
-    return approval
 
 
 async def _load_verified_approval(
