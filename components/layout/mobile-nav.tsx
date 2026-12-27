@@ -1,59 +1,81 @@
 'use client';
-import { useState } from 'react';
-import Link from 'next/link';
-import { usePathname } from 'next/navigation';
-import { Menu, X, Bot } from 'lucide-react';
-import { cn } from '@/lib/utils';
-import { navItems } from '@/lib/navigation';
 
-import { LogoutButton } from './logout-button';
+import { useEffect, useRef, useState } from 'react';
+import { Menu, X } from 'lucide-react';
 import { OrgSwitcher } from '@/components/organization/org-switcher';
+import { BrandMark } from './brand-mark';
+import { SidebarNav } from './sidebar-nav';
+import { LogoutButton } from './logout-button';
 
 export function MobileNav() {
   const [open, setOpen] = useState(false);
-  const pathname = usePathname();
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const drawerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+
+    const drawer = drawerRef.current;
+    if (drawer) {
+      const firstFocusable = drawer.querySelector<HTMLElement>(
+        'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      );
+      (firstFocusable ?? drawer).focus();
+    }
+
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setOpen(false);
+        toggleRef.current?.focus();
+      }
+    }
+
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [open]);
+
+  function handleClose() {
+    setOpen(false);
+    toggleRef.current?.focus();
+  }
 
   return (
     <div className="md:hidden">
-      <div className="flex items-center justify-between p-4 bg-slate-950 border-b border-slate-800">
-        <div className="flex items-center gap-2">
-          <div className="h-8 w-8 rounded-lg bg-blue-600 flex items-center justify-center">
-            <Bot className="h-5 w-5 text-white" />
-          </div>
-          <span className="text-xl font-bold text-slate-100 tracking-tight">Aptlyst AI</span>
-        </div>
-        <button 
-          onClick={() => setOpen(!open)}
-          className="p-2 text-slate-400 hover:text-slate-100"
+      <header className="flex h-14 items-center justify-between border-b border-border-subtle bg-sidebar px-4">
+        <BrandMark />
+        <button
+          ref={toggleRef}
+          type="button"
+          onClick={() => setOpen((prev) => !prev)}
+          aria-expanded={open}
+          aria-controls="mobile-nav-drawer"
+          aria-label={open ? 'Close navigation menu' : 'Open navigation menu'}
+          className="inline-flex h-9 w-9 items-center justify-center rounded-md border border-transparent text-ink-secondary transition-colors hover:border-border-subtle hover:bg-surface hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sand"
         >
-          {open ? <X className="h-6 w-6" /> : <Menu className="h-6 w-6" />}
+          {open ? (
+            <X className="h-5 w-5" strokeWidth={1.5} aria-hidden="true" />
+          ) : (
+            <Menu className="h-5 w-5" strokeWidth={1.5} aria-hidden="true" />
+          )}
         </button>
-      </div>
+      </header>
 
       {open && (
-        <div className="fixed inset-0 top-[73px] z-50 bg-slate-950 border-t border-slate-800 flex flex-col justify-between">
+        <div
+          ref={drawerRef}
+          tabIndex={-1}
+          id="mobile-nav-drawer"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Navigation menu"
+          className="fixed inset-x-0 bottom-0 top-14 z-50 flex flex-col bg-sidebar focus:outline-none"
+        >
+          <OrgSwitcher />
           <div className="flex-1 overflow-y-auto">
-            <OrgSwitcher />
-            <nav className="p-4 space-y-1">
-              {navItems.map((item) => (
-                <Link
-                  key={item.name}
-                  href={item.href}
-                  onClick={() => setOpen(false)}
-                  className={cn(
-                    "flex items-center gap-3 px-4 py-3 rounded-md text-base font-medium transition-colors",
-                    pathname === item.href
-                      ? "bg-slate-900 text-slate-100"
-                      : "text-slate-400 hover:text-slate-100 hover:bg-slate-900/50"
-                  )}
-                >
-                  <item.icon className="h-5 w-5" />
-                  {item.name}
-                </Link>
-              ))}
-            </nav>
+            <SidebarNav onNavigate={handleClose} />
           </div>
-          <div className="p-4 border-t border-slate-800">
+          <div className="shrink-0 border-t border-border-subtle p-3">
             <LogoutButton />
           </div>
         </div>

@@ -6,16 +6,18 @@ import { OrganizationGate } from '@/components/organization/organization-gate';
 /**
  * Layout for authenticated app pages — includes sidebar and mobile nav.
  * All routes in this group require a valid Supabase session
- * (enforced by middleware.ts before this layout renders).
+ * (enforced by proxy.ts before this layout renders).
  */
 export default function AppLayout({ children }: { children: React.ReactNode }) {
   return (
     <OrganizationProvider>
-      <div className="flex flex-col md:flex-row h-screen overflow-hidden">
+      <div className="flex min-h-screen flex-col bg-canvas text-ink md:h-screen md:flex-row md:overflow-hidden">
         <Sidebar />
         <MobileNav />
-        <main className="flex-1 overflow-y-auto bg-slate-900 md:border-l md:border-slate-800">
-          <OrganizationGate>{children}</OrganizationGate>
+        <main className="flex-1 overflow-y-auto bg-canvas md:border-l md:border-border-subtle">
+          <div className="mx-auto w-full max-w-[1440px]">
+            <OrganizationGate>{children}</OrganizationGate>
+          </div>
         </main>
       </div>
     </OrganizationProvider>
