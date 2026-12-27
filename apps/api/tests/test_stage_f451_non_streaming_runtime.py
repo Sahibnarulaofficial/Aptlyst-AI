@@ -101,6 +101,14 @@ def _provider(name: str = "gemini", *, response: LLMResponse | None = None, exc:
     return p
 
 
+def _clear_dispute_db() -> AsyncMock:
+    db = AsyncMock()
+    res = MagicMock()
+    res.scalar_one_or_none.return_value = None
+    db.execute = AsyncMock(return_value=res)
+    return db
+
+
 @pytest.mark.asyncio
 async def test_managed_gemini_turn_reserves_infers_and_settles_actual_usage() -> None:
     org_id, period_id, task_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
@@ -123,6 +131,7 @@ async def test_managed_gemini_turn_reserves_infers_and_settles_actual_usage() ->
         schedule=_schedule(),
         reservation_micro_credits=200_000,
         messages=[LLMMessage(role="user", content="Hi")],
+        db=_clear_dispute_db(),
     )
     assert out.status == ManagedTurnStatus.COMPLETED
     assert out.response is resp
@@ -152,6 +161,7 @@ async def test_managed_gemini_definite_timeout_cancel_and_tenant_mismatch() -> N
         schedule=_schedule(),
         reservation_micro_credits=50_000,
         messages=[LLMMessage(role="user", content="Hi")],
+        db=_clear_dispute_db(),
     )
     assert out_def.status == ManagedTurnStatus.DEFINITE_PRE_DISPATCH_FAILURE
     assert client.release_credits.await_count == 1
@@ -169,6 +179,7 @@ async def test_managed_gemini_definite_timeout_cancel_and_tenant_mismatch() -> N
         schedule=_schedule(),
         reservation_micro_credits=50_000,
         messages=[LLMMessage(role="user", content="Hi")],
+        db=_clear_dispute_db(),
     )
     assert out_to.status == ManagedTurnStatus.RECONCILIATION_REQUIRED
     assert out_to.reconciliation is not None and out_to.reconciliation.retained_micro_credits == 50_000
@@ -188,6 +199,7 @@ async def test_managed_gemini_definite_timeout_cancel_and_tenant_mismatch() -> N
             schedule=_schedule(),
             reservation_micro_credits=50_000,
             messages=[LLMMessage(role="user", content="Hi")],
+            db=_clear_dispute_db(),
         )
     assert cl3.release_credits.await_count == 0
 
@@ -204,6 +216,7 @@ async def test_managed_gemini_definite_timeout_cancel_and_tenant_mismatch() -> N
         schedule=_schedule(),
         reservation_micro_credits=50_000,
         messages=[LLMMessage(role="user", content="Hi")],
+        db=_clear_dispute_db(),
     )
     assert out_mm.status == ManagedTurnStatus.BLOCKED
     assert cl4.reserve_credits.await_count == 0
@@ -220,6 +233,7 @@ async def test_managed_gemini_definite_timeout_cancel_and_tenant_mismatch() -> N
         schedule=_schedule(),
         reservation_micro_credits=50_000,
         messages=[LLMMessage(role="user", content="Hi")],
+        db=_clear_dispute_db(),
     )
     assert out_wp.status == ManagedTurnStatus.BLOCKED
     assert cl4.reserve_credits.await_count == 0

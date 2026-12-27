@@ -90,7 +90,7 @@ async def execute_non_streaming_managed_gemini_turn(
     temperature: float = 0.7,
     max_tokens: int = 1000,
     timeout_seconds: float = 10.0,
-    db: object | None = None,
+    db: object,
     environment: str | None = None,
 ) -> ManagedTurnOutcome:
     """Execute one non-streaming managed-Gemini turn with full credit lifecycle safety."""
@@ -249,7 +249,7 @@ async def stream_managed_gemini_turn(
     temperature: float = 0.7,
     max_tokens: int = 1000,
     timeout_seconds: float = 10.0,
-    db: object | None = None,
+    db: object,
     environment: str | None = None,
 ) -> AsyncIterator[ManagedStreamEvent]:
     """Stream one managed-Gemini turn with strict reservation/settlement/cancel safety.
