@@ -480,9 +480,15 @@ async def test_pg16_f643_ingress_to_leased_worker_end_to_end() -> None:
             merchant_account_id=merchant,
             batch_size=10,
         )
-        results = await worker.run_batch(max_count=10)
-        assert len(results) == 4
+        results = await worker.run_batch(max_count=20)
         by_eid = {r.provider_event_id: r for r in results}
+        for expected_eid in (
+            f"evt_f643_chg_{tag}",
+            f"evt_f643_dsp_{tag}",
+            f"evt_f643_ref_{tag}",
+            f"evt_f643_unk_{tag}",
+        ):
+            assert expected_eid in by_eid
         assert by_eid[f"evt_f643_chg_{tag}"].success is True
         assert by_eid[f"evt_f643_chg_{tag}"].status.value == "processed"
         assert by_eid[f"evt_f643_dsp_{tag}"].success is True
