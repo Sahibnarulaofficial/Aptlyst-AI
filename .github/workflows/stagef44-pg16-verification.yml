@@ -120,7 +120,8 @@ jobs:
             tests/test_stage_f63_commercial_policies.py \
             tests/test_postgres_stage_f63_commercial_policies.py \
             tests/test_stage_f64_razorpay_lifecycle_bridge.py \
-            tests/test_postgres_stage_f64_razorpay_lifecycle_bridge.py
+            tests/test_postgres_stage_f64_razorpay_lifecycle_bridge.py \
+            tests/test_postgres_stage_f65_razorpay_e2e.py
 
       - name: Upload Stage F.4.4 JUnit artifact
         if: always()
