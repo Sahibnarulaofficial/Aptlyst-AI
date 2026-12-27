@@ -161,7 +161,7 @@ async def _verify_active_subscription_and_period(
         )
 
     sub = eligible[0]
-    if getattr(sub, "dispute_frozen", False) is True:
+    if any(getattr(s, "dispute_frozen", False) is True for s in all_subs):
         raise SessionSubscriptionIneligibleError(
             "New visitor conversations are paused while a payment dispute is unresolved."
         )

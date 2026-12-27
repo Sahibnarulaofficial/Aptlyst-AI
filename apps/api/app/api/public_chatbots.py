@@ -350,6 +350,15 @@ async def create_visitor_conversation(
             detail="Chatbot not found",
         )
 
+    # Stage F.6.3.2: block NEW visitor conversations during unresolved payment disputes.
+    from app.services.billing.refunds_and_disputes import is_organization_dispute_frozen
+
+    if await is_organization_dispute_frozen(db, organization_id=bot.organization_id):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="This assistant is temporarily unavailable.",
+        )
+
     conv_id = uuid.uuid4()
     requested_visitor_id = body.visitor_id if body else None
     token, visitor_id = create_visitor_token(
@@ -707,9 +716,10 @@ async def stream_visitor_message(
                 raise
         else:
             # Session accounting runs only for newly persisted visitor messages when enabled
+            consumed_session_id: uuid.UUID | None = None
             if getattr(settings, "session_accounting_enabled", False) is True:
                 try:
-                    await record_visitor_message_session(
+                    stream_session_result = await record_visitor_message_session(
                         db=db,
                         conversation_id=conversation_id,
                         chatbot_id=bot.id,
@@ -717,6 +727,8 @@ async def stream_visitor_message(
                         idempotency_key=f"session:{visitor_msg.id}",
                     )
                     await db.commit()
+                    if stream_session_result is not None and stream_session_result.session_consumed:
+                        consumed_session_id = stream_session_result.session.id
                 except SessionTenantError:
                     await db.rollback()
                     raise HTTPException(
@@ -758,7 +770,11 @@ async def stream_visitor_message(
         or settings.llm_provider.strip().lower() not in ("mock", "disabled")
     )
 
+    _pre_dispatch_code_strs = frozenset(c.value for c in _DEFINITE_PRE_DISPATCH_ERROR_CODES) | {"PROVIDER_DISABLED"}
+    _stream_consumed_session_id = locals().get("consumed_session_id")
+
     async def _event_stream():
+        emitted_partial_output = False
         stream_iter = stream_assistant_reply(
             db=db,
             chatbot=bot,
@@ -769,7 +785,32 @@ async def stream_visitor_message(
         try:
             async with contextlib.aclosing(stream_iter) as stream:
                 async for item in stream:
-                    yield format_sse_event(item["event"], item["data"])
+                    ev_name = item.get("event")
+                    ev_data = item.get("data") or {}
+                    if ev_name in ("token", "delta", "chunk"):
+                        emitted_partial_output = True
+                    elif (
+                        ev_name == "error"
+                        and not emitted_partial_output
+                        and _stream_consumed_session_id is not None
+                        and str(ev_data.get("error_code") or "") in _pre_dispatch_code_strs
+                    ):
+                        try:
+                            await release_session_on_pre_dispatch_failure(
+                                db=db,
+                                session_id=_stream_consumed_session_id,
+                                expected_tenant_org_id=bot.organization_id,
+                                release_idempotency_key=f"release:{visitor_msg.id}",
+                                processing_started=False,
+                                partial_output_delivered=False,
+                                definite_pre_dispatch_rejection=True,
+                                provider_mode=settings.llm_provider.strip().lower(),
+                                reason=str(ev_data.get("error_code")),
+                            )
+                            await db.commit()
+                        except Exception:
+                            await db.rollback()
+                    yield format_sse_event(ev_name, ev_data)
         except Exception:
             logger.exception(
                 "Unexpected error during SSE streaming for conversation %s",

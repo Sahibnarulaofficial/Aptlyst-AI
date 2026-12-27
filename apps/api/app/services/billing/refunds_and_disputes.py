@@ -242,11 +242,19 @@ def evaluate_purchased_credit_refund_eligibility(
 
 @dataclass(frozen=True)
 class SubscriptionRefundResult:
+    """Result of an internal subscription entitlement refund adjustment.
+
+    NOTE: `external_refund_status` is strictly `'pending_provider_confirmation'`
+    because Razorpay monetary refund execution is deferred and never assumed
+    completed by internal database adjustments alone.
+    """
+
     action: Literal["revoked_full_refund", "retained_partial_refund", "already_applied"]
     subscription_id: uuid.UUID
     organization_id: uuid.UUID
     status: SubscriptionStatus
     dashboard_read_only: bool
+    external_refund_status: Literal["pending_provider_confirmation"] = "pending_provider_confirmation"
 
 
 async def apply_approved_subscription_refund(
@@ -416,11 +424,18 @@ async def apply_approved_purchased_credit_refund(
 
 @dataclass(frozen=True)
 class SessionPackRefundResult:
+    """Result of an internal prepaid session-pack balance adjustment.
+
+    NOTE: Does NOT confirm an external monetary refund (`external_refund_status`
+    remains `'pending_provider_confirmation'`).
+    """
+
     pack_id: uuid.UUID
     refunded_sessions: int
     remaining_sessions: int
     pack_status: str
     already_applied: bool = False
+    external_refund_status: Literal["pending_provider_confirmation"] = "pending_provider_confirmation"
 
 
 async def apply_approved_session_pack_refund(
@@ -657,3 +672,35 @@ async def resolve_payment_dispute(
     await db.commit()
     await db.refresh(dispute)
     return dispute
+
+
+async def is_organization_dispute_frozen(
+    db: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    environment: str | None = None,
+) -> bool:
+    """Authoritative DB check for any unresolved payment dispute on an organization.
+
+    Checks BOTH `subscriptions.dispute_frozen = true` AND any open
+    `billing_disputes.status = 'open'` row so callers never rely on untrusted
+    caller-supplied booleans.
+    """
+    sub_stmt = select(Subscription.id).where(
+        Subscription.organization_id == organization_id,
+        Subscription.dispute_frozen == True,
+    )
+    disp_stmt = select(BillingDispute.id).where(
+        BillingDispute.organization_id == organization_id,
+        BillingDispute.status == "open",
+    )
+    if environment is not None:
+        clean_env = environment.strip().lower()
+        sub_stmt = sub_stmt.where(Subscription.environment == clean_env)
+        disp_stmt = disp_stmt.where(BillingDispute.environment == clean_env)
+
+    sub_hit = (await db.execute(sub_stmt.limit(1))).scalar_one_or_none()
+    if sub_hit is not None:
+        return True
+    disp_hit = (await db.execute(disp_stmt.limit(1))).scalar_one_or_none()
+    return disp_hit is not None

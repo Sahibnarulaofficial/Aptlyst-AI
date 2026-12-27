@@ -431,6 +431,7 @@ async def test_pg16_f63_reversals_sessions_plans_refunds_and_disputes() -> None:
             )
             assert pk_ref.pack_status == "voided"
             assert pk_ref.remaining_sessions == 0
+            assert pk_ref.external_refund_status == "pending_provider_confirmation"
 
             # Duplicate replay of applied approval is a safe no-op
             pk_ref_replay = await apply_approved_session_pack_refund(
@@ -442,6 +443,73 @@ async def test_pg16_f63_reversals_sessions_plans_refunds_and_disputes() -> None:
             )
             assert pk_ref_replay.already_applied is True
 
+            # Closed-account purchased-credit reversal proof (never reopens account, records shortfall)
+            closed_bp_id = uuid.uuid4()
+            s.add(
+                OrganizationBillingPeriod(
+                    id=closed_bp_id,
+                    organization_id=org_id,
+                    subscription_id=sub_id,
+                    plan_tier="starter",
+                    monthly_token_quota=0,
+                    period_start=now - timedelta(days=40),
+                    period_end=now - timedelta(days=10),
+                    is_active=False,
+                    is_blocked=False,
+                )
+            )
+            await s.commit()
+
+        closed_acct = await client.provision_credit_account(
+            tenant=tenant,
+            billing_period_id=closed_bp_id,
+            pool_type="purchased",
+            idempotency_key=f"prov_closed_{tag}",
+            actor_user_id=actor_id,
+        )
+        closed_grant = await client.grant_renewal_credits(
+            tenant=tenant,
+            credit_account_id=closed_acct.id,
+            billing_period_id=closed_bp_id,
+            pool_type="purchased",
+            amount_credits=500,
+            idempotency_key=f"grant_closed_{tag}",
+            reason="closed_refund_seed",
+            actor_user_id=actor_id,
+        )
+        async with factory() as s:
+            await s.execute(
+                text("UPDATE credit_accounts SET status = 'closed' WHERE id = :id"),
+                {"id": closed_acct.id},
+            )
+            await s.commit()
+
+        closed_rev = await client.apply_credit_reversal(
+            tenant=tenant,
+            credit_account_id=closed_acct.id,
+            billing_period_id=closed_bp_id,
+            pool_type="purchased",
+            original_entry_id=closed_grant.id,
+            requested_amount_credits=300,
+            idempotency_key=f"rev_closed_{tag}",
+            reason="closed_account_refund_reconcile",
+            actor_user_id=actor_id,
+        )
+        assert closed_rev.account_status_at_reversal == "closed"
+        assert closed_rev.applied_amount_credits == 0
+        assert closed_rev.shortfall_amount_credits == 300
+        assert closed_rev.reconciliation_required is True
+        async with factory() as s:
+            st_after = (
+                await s.execute(
+                    text("SELECT status, granted_credits FROM credit_accounts WHERE id = :id"),
+                    {"id": closed_acct.id},
+                )
+            ).one()
+            assert st_after[0] == "closed"
+            assert st_after[1] == 500
+
+        async with factory() as s:
             disp = await open_payment_dispute(
                 s,
                 organization_id=org_id,
@@ -482,5 +550,6 @@ async def test_pg16_f63_reversals_sessions_plans_refunds_and_disputes() -> None:
             )
             assert sub_ref.action == "revoked_full_refund"
             assert sub_ref.dashboard_read_only is True
+            assert sub_ref.external_refund_status == "pending_provider_confirmation"
     finally:
         await engine.dispose()

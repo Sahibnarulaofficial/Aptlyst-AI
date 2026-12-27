@@ -265,15 +265,30 @@ class CreditCoordinator:
         model_name: str,
         schedule: CreditRateSchedule,
         reservation_micro_credits: int,
-        dispute_frozen: bool = False,
+        db: object | None = None,
+        environment: str | None = None,
     ) -> CreditReservationHandle:
-        """Discover eligible accounts and reserve micro-credits (`included` -> `purchased`)."""
-        if dispute_frozen is True:
-            raise CreditCoordinatorError(
-                "Credit reservations are frozen while a payment dispute is unresolved."
-            )
+        """Discover eligible accounts and reserve micro-credits (`included` -> `purchased`).
+
+        Stage F.6.3.2: resolves unresolved payment disputes authoritatively from
+        persisted DB state when `db` is provided (never trusts a caller-supplied
+        `dispute_frozen` boolean flag).
+        """
         if not isinstance(tenant, VerifiedTenantContext):
             raise CreditCoordinatorError("VerifiedTenantContext is required.")
+        if db is not None:
+            from app.services.billing.refunds_and_disputes import (
+                is_organization_dispute_frozen,
+            )
+
+            if await is_organization_dispute_frozen(
+                db,  # type: ignore[arg-type]
+                organization_id=tenant.organization_id,
+                environment=environment,
+            ):
+                raise CreditCoordinatorError(
+                    "Credit reservations are frozen while a payment dispute is unresolved."
+                )
         if not isinstance(billing_period_id, uuid.UUID):
             raise CreditCoordinatorError("billing_period_id must be a UUID.")
         _require_active_schedule(schedule, model_name)
