@@ -236,6 +236,10 @@ async def test_bridge_maps_activation_topup_pack_refund_and_replay() -> None:
     with (
         patch("app.services.billing.razorpay.lifecycle_bridge.verify_razorpay_webhook_signature"),
         patch(
+            "app.services.billing.razorpay.lifecycle_bridge.ingest_razorpay_webhook_event",
+            new=AsyncMock(return_value=(MagicMock(), True)),
+        ) as mock_ingest,
+        patch(
             "app.services.billing.razorpay.lifecycle_bridge.register_internal_billing_event",
             new=AsyncMock(side_effect=[reg_ok, reg_dup, reg_ok, reg_ok]),
         ) as mock_reg,
@@ -334,6 +338,8 @@ async def test_bridge_maps_activation_topup_pack_refund_and_replay() -> None:
             sku_catalog=_TEST_CATALOG,
         )
         assert r5.action == "deferred_requires_support_approval"
+        assert r5.webhook_staged is True
+        assert mock_ingest.await_count == 5
         assert mock_reg.await_count == 4
 
 

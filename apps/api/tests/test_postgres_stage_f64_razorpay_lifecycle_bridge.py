@@ -65,6 +65,7 @@ async def test_pg16_f64_razorpay_bridge_queue_idempotency_conflict_and_dispute()
                     organization_id=org_id,
                     provider="razorpay",
                     provider_customer_id=f"cust_{tag}",
+                    provider_subscription_id=f"sub_rzp_{tag}",
                     provider_plan_id="plan_test_starter",
                     merchant_account_id="test_merchant",
                     environment="test",
@@ -99,7 +100,7 @@ async def test_pg16_f64_razorpay_bridge_queue_idempotency_conflict_and_dispute()
                 "contains": ["subscription", "payment"],
                 "created_at": int(now.timestamp()),
                 "payload": {
-                    "subscription": {"entity": {"plan_id": "plan_test_starter"}},
+                    "subscription": {"entity": {"id": f"sub_rzp_{tag}", "plan_id": "plan_test_starter"}},
                     "payment": {"entity": {"id": f"pay_act_{tag}", "status": "captured", "amount": 9900, "currency": "INR"}},
                 },
             }
@@ -114,7 +115,7 @@ async def test_pg16_f64_razorpay_bridge_queue_idempotency_conflict_and_dispute()
                 "contains": ["subscription", "payment"],
                 "created_at": int(now.timestamp()) + 10,
                 "payload": {
-                    "subscription": {"entity": {"plan_id": "plan_test_starter"}},
+                    "subscription": {"entity": {"id": f"sub_rzp_{tag}", "plan_id": "plan_test_starter"}},
                     "payment": {"entity": {"id": f"pay_alt_{tag}", "status": "captured", "amount": 9900, "currency": "INR"}},
                 },
             }
@@ -126,52 +127,87 @@ async def test_pg16_f64_razorpay_bridge_queue_idempotency_conflict_and_dispute()
                     s,
                     raw_payload=raw_act,
                     sig_header="ok",
+                    event_id_header=f"evt_act_{tag}",
                     environment="test",
-                    organization_id=org_id,
-                    subscription_id=sub_id,
-                    billing_period_id=bp_id,
                     actor_user_id=actor_id,
                     sku_catalog=catalog,
                 )
                 assert r1.action == "enqueued"
+                assert r1.webhook_staged is True
 
             async with factory() as s:
                 r2 = await bridge_verified_razorpay_webhook(
                     s,
                     raw_payload=raw_act,
                     sig_header="ok",
+                    event_id_header=f"evt_act_{tag}",
                     environment="test",
-                    organization_id=org_id,
-                    subscription_id=sub_id,
-                    billing_period_id=bp_id,
                     actor_user_id=actor_id,
                     sku_catalog=catalog,
                 )
                 assert r2.action == "replayed"
+                assert r2.webhook_duplicate is True
 
             async with factory() as s:
                 r3 = await bridge_verified_razorpay_webhook(
                     s,
                     raw_payload=raw_conflict,
                     sig_header="ok",
+                    event_id_header=f"evt_act_{tag}",
                     environment="test",
-                    organization_id=org_id,
-                    subscription_id=sub_id,
-                    billing_period_id=bp_id,
                     actor_user_id=actor_id,
                     sku_catalog=catalog,
                 )
                 assert r3.action == "conflict"
 
+            # Refund event durably staged & deferred (never auto-applied)
+            raw_ref = json.dumps(
+                {
+                    "entity": "event",
+                    "account_id": "default",
+                    "event": "refund.processed",
+                    "contains": ["refund"],
+                    "created_at": int(now.timestamp()),
+                    "payload": {"refund": {"entity": {"id": f"rfnd_{tag}", "amount": 9900}}},
+                }
+            ).encode("utf-8")
+            async with factory() as s:
+                rr = await bridge_verified_razorpay_webhook(
+                    s,
+                    raw_payload=raw_ref,
+                    sig_header="ok",
+                    event_id_header=f"evt_ref_{tag}",
+                    environment="test",
+                    actor_user_id=actor_id,
+                    sku_catalog=catalog,
+                )
+                assert rr.action == "deferred_requires_support_approval"
+                assert rr.webhook_staged is True
+
+            async with factory() as s:
+                rr_dup = await bridge_verified_razorpay_webhook(
+                    s,
+                    raw_payload=raw_ref,
+                    sig_header="ok",
+                    event_id_header=f"evt_ref_{tag}",
+                    environment="test",
+                    actor_user_id=actor_id,
+                    sku_catalog=catalog,
+                )
+                assert rr_dup.action == "replayed"
+                assert rr_dup.webhook_duplicate is True
+
             raw_disp = json.dumps(
                 {
                     "entity": "event",
                     "account_id": "default",
-                    "id": f"evt_disp_{tag}",
                     "event": "payment.dispute.created",
-                    "contains": ["dispute"],
+                    "contains": ["dispute", "subscription"],
                     "created_at": int(now.timestamp()),
-                    "payload": {"dispute": {"entity": {"id": f"disp_{tag}", "reason_code": "fraud"}}},
+                    "payload": {
+                        "subscription": {"entity": {"id": f"sub_rzp_{tag}"}},
+                        "dispute": {"entity": {"id": f"disp_{tag}", "reason_code": "fraud"}},
+                    },
                 }
             ).encode("utf-8")
             async with factory() as s:
@@ -179,10 +215,8 @@ async def test_pg16_f64_razorpay_bridge_queue_idempotency_conflict_and_dispute()
                     s,
                     raw_payload=raw_disp,
                     sig_header="ok",
+                    event_id_header=f"evt_disp_{tag}",
                     environment="test",
-                    organization_id=org_id,
-                    subscription_id=sub_id,
-                    billing_period_id=bp_id,
                     actor_user_id=actor_id,
                     sku_catalog=catalog,
                 )
@@ -203,11 +237,13 @@ async def test_pg16_f64_razorpay_bridge_queue_idempotency_conflict_and_dispute()
                 {
                     "entity": "event",
                     "account_id": "default",
-                    "id": f"evt_won_{tag}",
                     "event": "payment.dispute.won",
-                    "contains": ["dispute"],
+                    "contains": ["dispute", "subscription"],
                     "created_at": int(now.timestamp()) + 5,
-                    "payload": {"dispute": {"entity": {"internal_dispute_id": str(rd.dispute_id)}}},
+                    "payload": {
+                        "subscription": {"entity": {"id": f"sub_rzp_{tag}"}},
+                        "dispute": {"entity": {"id": f"disp_{tag}"}},
+                    },
                 }
             ).encode("utf-8")
             async with factory() as s:
@@ -215,14 +251,38 @@ async def test_pg16_f64_razorpay_bridge_queue_idempotency_conflict_and_dispute()
                     s,
                     raw_payload=raw_won,
                     sig_header="ok",
+                    event_id_header=f"evt_won_{tag}",
                     environment="test",
-                    organization_id=org_id,
-                    subscription_id=sub_id,
-                    billing_period_id=bp_id,
                     actor_user_id=actor_id,
                     sku_catalog=catalog,
                 )
                 assert rw.action == "dispute_resolved"
+
+            # Conflicting lost event after won must return conflict (cannot flip outcome!)
+            raw_lost = json.dumps(
+                {
+                    "entity": "event",
+                    "account_id": "default",
+                    "event": "payment.dispute.lost",
+                    "contains": ["dispute", "subscription"],
+                    "created_at": int(now.timestamp()) + 10,
+                    "payload": {
+                        "subscription": {"entity": {"id": f"sub_rzp_{tag}"}},
+                        "dispute": {"entity": {"id": f"disp_{tag}"}},
+                    },
+                }
+            ).encode("utf-8")
+            async with factory() as s:
+                rl = await bridge_verified_razorpay_webhook(
+                    s,
+                    raw_payload=raw_lost,
+                    sig_header="ok",
+                    event_id_header=f"evt_lost_{tag}",
+                    environment="test",
+                    actor_user_id=actor_id,
+                    sku_catalog=catalog,
+                )
+                assert rl.action == "conflict"
 
             async with factory() as s:
                 ev_count = (
