@@ -16,11 +16,12 @@ export function LogoutButton() {
 
   return (
     <button
+      type="button"
       onClick={handleLogout}
-      className="flex items-center gap-2 w-full px-3 py-2 rounded-md text-sm font-medium text-slate-500 hover:text-slate-300 hover:bg-slate-900 transition-colors"
+      className="flex h-9 w-full items-center gap-2.5 rounded-md px-2.5 text-sm font-medium text-ink-muted transition-colors duration-150 ease-[var(--aptlyst-ease)] hover:bg-surface hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sand"
     >
-      <LogOut className="h-4 w-4" />
-      Sign out
+      <LogOut className="h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />
+      <span>Sign out</span>
     </button>
   );
 }

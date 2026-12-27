@@ -4,19 +4,17 @@ import React, { useState, useRef, useEffect } from 'react';
 import Link from 'next/link';
 import {
   Building2,
-  ShieldCheck,
   ChevronDown,
   Check,
   Plus,
-  X,
   AlertCircle,
-  Loader2,
   ArrowUpRight,
 } from 'lucide-react';
 import { useOrganization } from '@/lib/organization-context';
 import { ApiError } from '@/lib/api';
 import { createClient } from '@/lib/supabase/client';
 import { cn } from '@/lib/utils';
+import { Button, Dialog, Input, Label } from '@/components/ui';
 
 function isPaidEntitlement(appMetadata?: Record<string, unknown> | null): boolean {
   if (!appMetadata) return false;
@@ -113,22 +111,6 @@ export function OrgSwitcher() {
     };
   }, [isOpen]);
 
-  useEffect(() => {
-    if (!isCreateOpen) return;
-
-    function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape' && !isCreating) {
-        setIsCreateOpen(false);
-        setDialogError(null);
-      }
-    }
-
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [isCreateOpen, isCreating]);
-
   if (!currentOrg) return null;
 
   const ownedOrgCount = organizations.filter((org) => org.role === 'owner').length;
@@ -179,7 +161,10 @@ export function OrgSwitcher() {
   }
 
   return (
-    <div ref={containerRef} className="relative px-3 py-2 border-b border-slate-800 bg-slate-900/40">
+    <div
+      ref={containerRef}
+      className="relative border-y border-border-subtle px-3 py-2.5"
+    >
       <button
         type="button"
         onClick={() => setIsOpen((prev) => !prev)}
@@ -187,30 +172,34 @@ export function OrgSwitcher() {
         aria-haspopup="listbox"
         aria-controls="org-switcher-menu"
         className={cn(
-          'w-full flex items-center justify-between gap-2 p-1.5 rounded-lg transition-colors text-left border border-transparent',
-          'hover:bg-slate-800/70 hover:border-slate-700/60 focus:outline-none focus:ring-1 focus:ring-blue-500',
-          isOpen && 'bg-slate-800/80 border-slate-700',
+          'flex w-full items-center justify-between gap-2 rounded-lg border px-2 py-1.5 text-left',
+          'transition-[color,background-color,border-color] duration-150 ease-[var(--aptlyst-ease)]',
+          'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sand',
+          isOpen
+            ? 'border-border-strong bg-surface-elevated'
+            : 'border-transparent hover:border-border-subtle hover:bg-surface',
         )}
       >
-        <div className="flex items-center gap-2 min-w-0">
-          <div className="h-7 w-7 rounded bg-slate-800 border border-slate-700 flex items-center justify-center shrink-0">
-            <Building2 className="h-4 w-4 text-slate-300" />
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border-subtle bg-surface-elevated text-ink-secondary">
+            <Building2 className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
           </div>
-          <div className="flex flex-col min-w-0">
-            <span className="text-xs font-semibold text-slate-200 truncate leading-tight">
+          <div className="flex min-w-0 flex-col">
+            <span className="truncate text-sm font-medium leading-tight text-ink">
               {currentOrg.name}
             </span>
-            <span className="text-[10px] text-slate-400 capitalize flex items-center gap-1 mt-0.5">
-              <ShieldCheck className="h-2.5 w-2.5 text-blue-400" />
+            <span className="mt-0.5 truncate text-xs capitalize leading-tight text-ink-muted">
               {currentOrg.role}
             </span>
           </div>
         </div>
         <ChevronDown
           className={cn(
-            'h-4 w-4 text-slate-400 shrink-0 transition-transform duration-150',
-            isOpen && 'rotate-180 text-slate-200',
+            'h-4 w-4 shrink-0 text-ink-muted transition-transform duration-150 ease-[var(--aptlyst-ease)]',
+            isOpen && 'rotate-180 text-ink',
           )}
+          strokeWidth={1.5}
+          aria-hidden="true"
         />
       </button>
 
@@ -219,13 +208,14 @@ export function OrgSwitcher() {
           id="org-switcher-menu"
           role="listbox"
           aria-label="Select organization"
-          className="absolute top-full left-2 right-2 mt-1.5 z-40 bg-slate-950 border border-slate-800 rounded-lg shadow-xl p-1.5 space-y-1 animate-in fade-in-50 duration-100"
+          className="absolute left-3 right-3 top-full z-40 mt-1.5 space-y-1 rounded-xl border border-border-strong bg-surface p-1.5"
         >
-          <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-            Organizations ({organizations.length})
+          <div className="flex items-center justify-between px-2 py-1 text-xs font-medium text-ink-muted">
+            <span>Organizations</span>
+            <span className="font-mono tabular-nums">{organizations.length}</span>
           </div>
 
-          <div className="space-y-0.5 max-h-56 overflow-y-auto">
+          <div className="max-h-56 space-y-0.5 overflow-y-auto">
             {organizations.map((org) => {
               const isSelected = org.id === currentOrg.id;
               return (
@@ -239,40 +229,47 @@ export function OrgSwitcher() {
                     setIsOpen(false);
                   }}
                   className={cn(
-                    'w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-md text-xs transition-colors text-left',
+                    'flex w-full items-center justify-between gap-2 rounded-md border px-2 py-2 text-left text-sm transition-colors',
+                    'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sand',
                     isSelected
-                      ? 'bg-blue-600/15 text-blue-300 border border-blue-500/25'
-                      : 'text-slate-300 hover:bg-slate-900 hover:text-slate-100 border border-transparent',
+                      ? 'border-border-subtle bg-surface-elevated text-ink'
+                      : 'border-transparent text-ink-secondary hover:bg-surface-elevated/60 hover:text-ink',
                   )}
                 >
-                  <div className="flex items-center gap-2 min-w-0">
+                  <div className="flex min-w-0 items-center gap-2">
                     <Building2
                       className={cn(
-                        'h-3.5 w-3.5 shrink-0',
-                        isSelected ? 'text-blue-400' : 'text-slate-400',
+                        'h-4 w-4 shrink-0',
+                        isSelected ? 'text-sand' : 'text-ink-muted',
                       )}
+                      strokeWidth={1.5}
+                      aria-hidden="true"
                     />
-                    <div className="flex flex-col min-w-0">
-                      <span className="font-medium truncate">{org.name}</span>
-                      <span className="text-[10px] text-slate-500 capitalize">{org.role}</span>
+                    <div className="flex min-w-0 flex-col">
+                      <span className="truncate font-medium leading-tight">{org.name}</span>
+                      <span className="text-xs capitalize leading-tight text-ink-muted">
+                        {org.role}
+                      </span>
                     </div>
                   </div>
-                  {isSelected && <Check className="h-3.5 w-3.5 text-blue-400 shrink-0" />}
+                  {isSelected && (
+                    <Check className="h-4 w-4 shrink-0 text-sand" strokeWidth={1.5} aria-hidden="true" />
+                  )}
                 </button>
               );
             })}
           </div>
 
           {organizations.length === 1 && (
-            <div className="px-2 pt-2 pb-1 border-t border-slate-800/80 text-[11px] text-slate-500">
+            <p className="border-t border-border-subtle px-2 pb-1 pt-2 text-xs leading-4 text-ink-muted">
               Only 1 organization available.{' '}
               {isOwner && isPaidPlan !== true
                 ? 'Upgrade to create more organizations.'
                 : 'Create another organization to switch.'}
-            </div>
+            </p>
           )}
 
-          <div className="pt-1 mt-1 border-t border-slate-800">
+          <div className="mt-1 border-t border-border-subtle pt-1">
             <button
               type="button"
               onClick={() => {
@@ -281,143 +278,117 @@ export function OrgSwitcher() {
                 setNewOrgName('');
                 setDialogError(null);
               }}
-              className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-xs text-blue-400 hover:text-blue-300 hover:bg-slate-900 transition-colors text-left font-medium"
+              className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-xs font-medium text-sand transition-colors hover:bg-sand-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sand"
             >
-              <Plus className="h-3.5 w-3.5 shrink-0" />
+              <Plus className="h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />
               <span>Create organization</span>
             </button>
           </div>
         </div>
       )}
 
-      {isCreateOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="create-org-title"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
-        >
-          <div className="w-full max-w-sm bg-slate-950 border border-slate-800 rounded-xl p-5 shadow-2xl space-y-4 animate-in fade-in-50 zoom-in-95 duration-150">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <div className="h-7 w-7 rounded-lg bg-blue-600/10 border border-blue-500/20 flex items-center justify-center">
-                  <Building2 className="h-4 w-4 text-blue-400" />
-                </div>
-                <h2 id="create-org-title" className="text-sm font-semibold text-slate-100">
-                  Create organization
-                </h2>
+      <Dialog
+        open={isCreateOpen}
+        onClose={() => {
+          if (!isCreating) {
+            setIsCreateOpen(false);
+            setDialogError(null);
+          }
+        }}
+        closeDisabled={isCreating}
+        title="Create organization"
+        description={
+          isLimitReached
+            ? undefined
+            : 'Enter a name for your new organization workspace.'
+        }
+        footer={
+          <>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={isCreating}
+              onClick={() => {
+                setIsCreateOpen(false);
+                setDialogError(null);
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              form="create-org-form"
+              variant="primary"
+              size="sm"
+              loading={isCreating}
+              disabled={!newOrgName.trim() || isLimitReached}
+            >
+              {isLimitReached ? 'Upgrade required' : 'Create organization'}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          {isLimitReached && (
+            <div
+              data-testid="upgrade-prompt-card"
+              className="space-y-2 rounded-lg border border-warning/30 bg-warning-soft p-3 text-xs"
+            >
+              <div className="flex items-start gap-2 font-medium text-warning">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />
+                <span>Free plan limit reached</span>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  if (!isCreating) {
-                    setIsCreateOpen(false);
-                    setDialogError(null);
-                  }
-                }}
-                disabled={isCreating}
-                className="text-slate-400 hover:text-slate-200 p-1 rounded-md transition-colors disabled:opacity-50"
-                aria-label="Close dialog"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            {isLimitReached ? (
-              <div
-                data-testid="upgrade-prompt-card"
-                className="p-3 bg-amber-950/40 border border-amber-800/60 rounded-xl space-y-2 text-xs"
-              >
-                <div className="flex items-start gap-2 text-amber-300 font-medium">
-                  <AlertCircle className="h-4 w-4 shrink-0 text-amber-400 mt-0.5" />
-                  <span>Free plan limit reached</span>
-                </div>
-                <p className="text-slate-300 pl-6 text-[11px] leading-relaxed">
-                  Free accounts can own up to 1 organization. To create and manage additional
-                  organizations, please contact your administrator to provision a paid plan (self-serve billing is in preview).
-                </p>
-                <div className="pl-6 pt-1">
-                  <Link
-                    href="/billing"
-                    onClick={() => {
-                      setIsCreateOpen(false);
-                      setDialogError(null);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium text-xs transition-colors"
-                  >
-                    <span>View Billing Plans</span>
-                    <ArrowUpRight className="h-3.5 w-3.5" />
-                  </Link>
-                </div>
-              </div>
-            ) : (
-              <p className="text-xs text-slate-400">
-                Enter a name for your new organization workspace.
+              <p className="pl-6 leading-5 text-ink-secondary">
+                Free accounts can own up to 1 organization. To create and manage additional
+                organizations, contact your administrator to provision a paid plan.
               </p>
-            )}
-
-            {dialogError && !isLimitReached && (
-              <div className="p-2.5 bg-red-950/40 border border-red-800/60 rounded-lg flex items-start gap-2 text-red-300 text-xs">
-                <AlertCircle className="h-4 w-4 shrink-0 text-red-400 mt-0.5" />
-                <span>{dialogError}</span>
-              </div>
-            )}
-
-            <form onSubmit={handleCreateSubmit} className="space-y-4">
-              <div className="space-y-1.5">
-                <label htmlFor="new-org-name" className="text-xs font-medium text-slate-300">
-                  Organization name *
-                </label>
-                <input
-                  id="new-org-name"
-                  type="text"
-                  required
-                  autoFocus
-                  maxLength={255}
-                  disabled={isCreating || isLimitReached}
-                  value={newOrgName}
-                  onChange={(e) => {
-                    setNewOrgName(e.target.value);
-                    if (dialogError) setDialogError(null);
-                  }}
-                  placeholder="e.g. Acme Corp"
-                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition-all disabled:opacity-50"
-                />
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  disabled={isCreating}
+              <div className="pl-6 pt-1">
+                <Link
+                  href="/billing"
                   onClick={() => {
                     setIsCreateOpen(false);
                     setDialogError(null);
                   }}
-                  className="px-3 py-1.5 text-xs font-medium text-slate-400 hover:text-slate-200 hover:bg-slate-900 rounded-lg transition-colors disabled:opacity-50"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md bg-sand px-3 text-xs font-medium text-sand-ink transition-colors hover:bg-sand-hover"
                 >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={isCreating || !newOrgName.trim() || isLimitReached}
-                  className="inline-flex items-center gap-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed text-white px-3.5 py-1.5 rounded-lg font-medium transition-colors text-xs"
-                >
-                  {isCreating ? (
-                    <>
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      <span>Creating…</span>
-                    </>
-                  ) : isLimitReached ? (
-                    <span>Upgrade required</span>
-                  ) : (
-                    <span>Create organization</span>
-                  )}
-                </button>
+                  <span>View billing</span>
+                  <ArrowUpRight className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
+                </Link>
               </div>
-            </form>
-          </div>
+            </div>
+          )}
+
+          {dialogError && !isLimitReached && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-danger/30 bg-danger-soft p-2.5 text-xs text-danger"
+            >
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />
+              <span>{dialogError}</span>
+            </div>
+          )}
+
+          <form id="create-org-form" onSubmit={handleCreateSubmit} className="space-y-1.5">
+            <Label htmlFor="new-org-name" required>
+              Organization name
+            </Label>
+            <Input
+              id="new-org-name"
+              type="text"
+              required
+              autoFocus
+              maxLength={255}
+              disabled={isCreating || isLimitReached}
+              value={newOrgName}
+              onChange={(e) => {
+                setNewOrgName(e.target.value);
+                if (dialogError) setDialogError(null);
+              }}
+              placeholder="Acme Corp"
+            />
+          </form>
         </div>
-      )}
+      </Dialog>
     </div>
   );
 }
