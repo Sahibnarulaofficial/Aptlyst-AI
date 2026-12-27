@@ -321,6 +321,17 @@ async def test_pg16_f64_razorpay_bridge_queue_idempotency_conflict_and_dispute()
                     )
                 ).scalar_one()
                 assert ev_count == 1
-                assert conf_count == 1
+                # Conflicting duplicate is blocked at webhook staging before reaching internal_billing_events
+                assert conf_count == 0
+                staged_pay_id = (
+                    await s.execute(
+                        text(
+                            "SELECT payload->'payload'->'payment'->'entity'->>'id' "
+                            "FROM billing_webhook_events WHERE provider_event_id = :eid"
+                        ),
+                        {"eid": f"evt_act_{tag}"},
+                    )
+                ).scalar_one()
+                assert staged_pay_id == f"pay_act_{tag}"
     finally:
         await engine.dispose()

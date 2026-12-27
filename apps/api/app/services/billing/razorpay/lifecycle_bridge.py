@@ -606,14 +606,23 @@ async def bridge_verified_razorpay_webhook(
             detail=f"Razorpay event '{event_name}' is not mapped in Stage F.6.4 test-mode bridge.",
         )
 
-    _, is_new = await ingest_razorpay_webhook_event(
-        db,
-        event_id=rzp_event_id,
-        event_type=event_name,
-        payload=envelope,
-        merchant_account_id=merchant_account_id,
-        environment="test",
-    )
+    try:
+        _, is_new = await ingest_razorpay_webhook_event(
+            db,
+            event_id=rzp_event_id,
+            event_type=event_name,
+            payload=envelope,
+            merchant_account_id=merchant_account_id,
+            environment="test",
+        )
+    except RazorpayWebhookPayloadConflictError as exc:
+        return BridgeResult(
+            action="conflict",
+            razorpay_event=event_name,
+            event_id=rzp_event_id,
+            webhook_staged=True,
+            detail=str(exc),
+        )
     reg = await register_internal_billing_event(
         db,
         event=internal_event,
