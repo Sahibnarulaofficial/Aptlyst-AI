@@ -46,6 +46,7 @@ from app.models.commercial_lifecycle import BillingDispute
 from app.models.organization import OrganizationMember
 from app.models.payment import BillingPayment, BillingWebhookEvent
 from app.models.subscription import Subscription
+from app.models.system_principal import SystemBillingPrincipal
 from app.services.billing.event_queue_service import (
     EventRegistrationResult,
     register_internal_billing_event,
@@ -121,9 +122,10 @@ class RazorpayBridgeActorAuthorizationError(RazorpayBridgeConfigurationError):
     """Raised when the configured bridge system actor is missing, invalid, or unauthorized."""
 
 
-# Explicit subset of real ISO 4217 currency codes accepted in test-mode SKU catalogs.
-# Rejects arbitrary 3-letter strings like 'ZZZ', 'FOO', or 'XXX'.
-SUPPORTED_ISO_4217_CURRENCIES: frozenset[str] = frozenset({
+# Explicit subset allowlist of supported currencies for the test-mode SKU catalog.
+# NOTE: This is NOT the complete ISO 4217 catalogue; it permits only explicitly
+# supported test-catalog currency codes and rejects arbitrary 3-letter strings.
+SUPPORTED_TEST_CATALOG_CURRENCIES: frozenset[str] = frozenset({
     "AED",
     "AUD",
     "CAD",
@@ -136,11 +138,11 @@ SUPPORTED_ISO_4217_CURRENCIES: frozenset[str] = frozenset({
 })
 
 
-def _validate_iso_4217_currency(raw_currency: Any, context: str) -> str:
+def _validate_test_catalog_currency(raw_currency: Any, context: str) -> str:
     currency = str(raw_currency or "").strip().upper()
-    if currency not in SUPPORTED_ISO_4217_CURRENCIES:
+    if currency not in SUPPORTED_TEST_CATALOG_CURRENCIES:
         raise RazorpayBridgeConfigurationError(
-            f"{context} expected_currency '{raw_currency}' is not a supported ISO 4217 currency code."
+            f"{context} expected_currency '{raw_currency}' is not in the supported test-catalog currency set."
         )
     return currency
 
@@ -171,19 +173,55 @@ class TrustedBillingBridgeActor:
 async def verify_trusted_bridge_actor(
     db: AsyncSession,
     actor: TrustedBillingBridgeActor | uuid.UUID,
+    *,
+    expected_environment: str = "test",
+    expected_role: Literal["razorpay_test_bridge_worker"] = "razorpay_test_bridge_worker",
 ) -> TrustedBillingBridgeActor:
-    """Verify at runtime (never at import time) that the bridge actor is not an ordinary org member.
+    """Verify at runtime (never cached, never at import time) against persisted authority.
 
-    Repository schema note: Aptlyst AI has no persisted `service_principals` / `system_actors`
-    table and does not query `auth.users` across schemas from app roles. This guard reuses
-    the `source='system_billing'` convention and fails closed if the configured UUID belongs
-    to any ordinary `organization_members` row (member, admin, or owner).
+    Checks in order (all fail closed):
+    1. Valid non-nil UUID with `source='system_billing'` and expected `designated_role`.
+    2. Authoritative `public.system_billing_principals` record exists.
+    3. Principal is `status='active'` and `revoked_at IS NULL` (revocation takes effect
+       immediately on subsequent event processing).
+    4. `principal_type` and `designated_role` match `expected_role`.
+    5. `environment` matches `expected_environment`.
+    6. Defense-in-depth: UUID is NOT present as an ordinary `organization_members` row.
     """
     trusted = (
         actor
         if isinstance(actor, TrustedBillingBridgeActor)
-        else TrustedBillingBridgeActor(actor_user_id=actor)
+        else TrustedBillingBridgeActor(actor_user_id=actor, designated_role=expected_role)
     )
+    principal = (
+        await db.execute(
+            select(SystemBillingPrincipal).where(
+                SystemBillingPrincipal.id == trusted.actor_user_id
+            )
+        )
+    ).scalar_one_or_none()
+    if principal is None:
+        raise RazorpayBridgeActorAuthorizationError(
+            "Configured bridge system actor is not registered in system_billing_principals."
+        )
+    if principal.status != "active" or principal.revoked_at is not None:
+        raise RazorpayBridgeActorAuthorizationError(
+            "Configured bridge system actor is revoked and cannot authorize billing operations."
+        )
+    if (
+        principal.principal_type != expected_role
+        or principal.designated_role != expected_role
+    ):
+        raise RazorpayBridgeActorAuthorizationError(
+            f"Configured bridge system actor has unauthorized role/type "
+            f"('{principal.principal_type}'/'{principal.designated_role}'); expected '{expected_role}'."
+        )
+    if (principal.environment or "").strip().lower() != expected_environment.strip().lower():
+        raise RazorpayBridgeActorAuthorizationError(
+            f"Configured bridge system actor environment '{principal.environment}' "
+            f"does not match required environment '{expected_environment}'."
+        )
+
     member_row = (
         await db.execute(
             select(OrganizationMember.user_id)
@@ -477,6 +515,15 @@ async def bridge_staged_razorpay_event(
         raise RazorpayBridgeValidationError("Staged webhook missing provider_event_id.")
     effective_at = _parse_utc_epoch(envelope.get("created_at"))
 
+    # 0. Verify authoritative persisted system billing principal for ALL bridge events
+    #    (including refunds) before any staging decision or lifecycle mutation.
+    await verify_trusted_bridge_actor(
+        db,
+        actor_user_id,
+        expected_environment="test",
+        expected_role="razorpay_test_bridge_worker",
+    )
+
     # 1. Refunds: NEVER auto-approve or auto-apply. Resolve payment provenance only.
     if event_name in ("refund.created", "refund.processed", "refund.failed"):
         refund_ent = ((envelope.get("payload") or {}).get("refund") or {}).get("entity") or {}
@@ -520,11 +567,7 @@ async def bridge_staged_razorpay_event(
             detail="Verified refund event durably staged with resolved payment provenance; support approval required.",
         )
 
-    # 2. Validate actor is not an ordinary organization member before any lifecycle mutation.
-    if event_name not in ("refund.created", "refund.processed", "refund.failed"):
-        await verify_trusted_bridge_actor(db, actor_user_id)
-
-    # 3. Resolve authoritative persisted test-mode subscription & billing period.
+    # 2. Resolve authoritative persisted test-mode subscription & billing period.
     if _resolved_provenance is not None:
         sub, period = _resolved_provenance
     else:
@@ -1034,7 +1077,7 @@ def load_test_mode_sku_catalog_from_json(raw_json: str | None) -> TestModeSkuCat
             raise RazorpayBridgeConfigurationError(
                 f"Plan '{plan_id}' expected_amount_minor_units must be a positive integer."
             )
-        currency = _validate_iso_4217_currency(
+        currency = _validate_test_catalog_currency(
             entry.get("expected_currency"), f"Plan '{plan_id}'"
         )
         plans[plan_id] = TestModePlanSku(
@@ -1063,7 +1106,7 @@ def load_test_mode_sku_catalog_from_json(raw_json: str | None) -> TestModeSkuCat
             raise RazorpayBridgeConfigurationError(
                 f"Addon '{sku_code}' expected_amount_minor_units must be a positive integer."
             )
-        currency = _validate_iso_4217_currency(
+        currency = _validate_test_catalog_currency(
             entry.get("expected_currency"), f"Addon '{sku_code}'"
         )
         top_up_micros: int | None = None

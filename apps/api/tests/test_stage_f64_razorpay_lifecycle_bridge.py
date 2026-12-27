@@ -504,6 +504,10 @@ async def test_bridge_staged_event_checks_signature_env_and_lease_without_reveri
             "app.services.billing.razorpay.lifecycle_bridge.assert_valid_worker_lease",
             new=AsyncMock(),
         ) as mock_lease,
+        patch(
+            "app.services.billing.razorpay.lifecycle_bridge.verify_trusted_bridge_actor",
+            new=AsyncMock(),
+        ) as mock_actor,
     ):
         res = await bridge_staged_razorpay_event(
             db,
@@ -514,6 +518,7 @@ async def test_bridge_staged_event_checks_signature_env_and_lease_without_reveri
         )
     assert res.action == "deferred_unassociated_reconciliation"
     mock_lease.assert_awaited_once()
+    mock_actor.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -540,9 +545,15 @@ async def test_worker_handler_registration_and_error_translation() -> None:
         sku_catalog=_TEST_CATALOG,
         actor_user_id=actor_id,
     )
-    with patch(
-        "app.services.billing.razorpay.lifecycle_bridge.assert_valid_worker_lease",
-        new=AsyncMock(),
+    with (
+        patch(
+            "app.services.billing.razorpay.lifecycle_bridge.assert_valid_worker_lease",
+            new=AsyncMock(),
+        ),
+        patch(
+            "app.services.billing.razorpay.lifecycle_bridge.verify_trusted_bridge_actor",
+            new=AsyncMock(),
+        ),
     ):
         with pytest.raises(RazorpayScopeMismatchError):
             await handler(_make_claimed("subscription.charged", environment="live"), AsyncMock())
@@ -805,15 +816,69 @@ async def test_f6441_trusted_actor_rejects_org_member_and_bad_context() -> None:
     with pytest.raises(RazorpayBridgeActorAuthorizationError):
         TrustedBillingBridgeActor(actor_user_id=actor_id, designated_role="admin")  # type: ignore[arg-type]
 
-    # Ordinary organization member rejected at runtime
+    # Missing / random non-member UUID not in system_billing_principals rejected
+    db_missing = AsyncMock()
+    db_missing.execute = AsyncMock(return_value=_scalar_result(None))
+    with pytest.raises(RazorpayBridgeActorAuthorizationError, match="not registered"):
+        await verify_trusted_bridge_actor(db_missing, actor_id)
+
+    def _principal(
+        *,
+        status: str = "active",
+        revoked_at=None,
+        principal_type: str = "razorpay_test_bridge_worker",
+        designated_role: str = "razorpay_test_bridge_worker",
+        environment: str = "test",
+    ):
+        return SimpleNamespace(
+            id=actor_id,
+            status=status,
+            revoked_at=revoked_at,
+            principal_type=principal_type,
+            designated_role=designated_role,
+            environment=environment,
+        )
+
+    # Revoked principal rejected
+    db_revoked = AsyncMock()
+    db_revoked.execute = AsyncMock(
+        return_value=_scalar_result(_principal(status="revoked", revoked_at=object()))
+    )
+    with pytest.raises(RazorpayBridgeActorAuthorizationError, match="revoked"):
+        await verify_trusted_bridge_actor(db_revoked, actor_id)
+
+    # Wrong role rejected
+    db_role = AsyncMock()
+    db_role.execute = AsyncMock(
+        return_value=_scalar_result(
+            _principal(
+                principal_type="billing_lifecycle_worker",
+                designated_role="billing_lifecycle_worker",
+            )
+        )
+    )
+    with pytest.raises(RazorpayBridgeActorAuthorizationError, match="unauthorized role"):
+        await verify_trusted_bridge_actor(db_role, actor_id)
+
+    # Wrong environment rejected
+    db_env = AsyncMock()
+    db_env.execute = AsyncMock(return_value=_scalar_result(_principal(environment="live")))
+    with pytest.raises(RazorpayBridgeActorAuthorizationError, match="environment"):
+        await verify_trusted_bridge_actor(db_env, actor_id)
+
+    # Ordinary organization member rejected even if principal row existed
     db_member = AsyncMock()
-    db_member.execute = AsyncMock(return_value=_scalar_result(actor_id))
+    db_member.execute = AsyncMock(
+        side_effect=[_scalar_result(_principal()), _scalar_result(actor_id)]
+    )
     with pytest.raises(RazorpayBridgeActorAuthorizationError, match="ordinary organization member"):
         await verify_trusted_bridge_actor(db_member, actor_id)
 
-    # Non-member designated system billing actor accepted
+    # Valid active persisted test-mode system principal accepted
     db_system = AsyncMock()
-    db_system.execute = AsyncMock(return_value=_scalar_result(None))
+    db_system.execute = AsyncMock(
+        side_effect=[_scalar_result(_principal()), _scalar_result(None)]
+    )
     verified = await verify_trusted_bridge_actor(db_system, actor_id)
     assert verified.actor_user_id == actor_id
     assert verified.source == "system_billing"
@@ -831,8 +896,18 @@ async def test_f6441_worker_handler_quarantines_unauthorized_org_member_actor() 
         sku_catalog=_TEST_CATALOG,
         actor_user_id=org_member_actor,
     )
+    principal = SimpleNamespace(
+        id=org_member_actor,
+        status="active",
+        revoked_at=None,
+        principal_type="razorpay_test_bridge_worker",
+        designated_role="razorpay_test_bridge_worker",
+        environment="test",
+    )
     db_member = AsyncMock()
-    db_member.execute = AsyncMock(return_value=_scalar_result(org_member_actor))
+    db_member.execute = AsyncMock(
+        side_effect=[_scalar_result(principal), _scalar_result(org_member_actor)]
+    )
     with patch(
         "app.services.billing.razorpay.lifecycle_bridge.assert_valid_worker_lease",
         new=AsyncMock(),
@@ -860,7 +935,7 @@ def test_f6441_iso_4217_currency_validation() -> None:
                 }
             }
         )
-        with pytest.raises(RazorpayBridgeConfigurationError, match="ISO 4217"):
+        with pytest.raises(RazorpayBridgeConfigurationError, match="supported test-catalog currency set"):
             load_test_mode_sku_catalog_from_json(bad_json)
 
     for real_currency in ("INR", "USD", "EUR"):

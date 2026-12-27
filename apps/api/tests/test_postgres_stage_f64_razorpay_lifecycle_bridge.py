@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.models.billing import OrganizationBillingPeriod
 from app.models.organization import Organization
 from app.models.subscription import Subscription, SubscriptionStatus
+from app.models.system_principal import SystemBillingPrincipal
 from app.services.billing.razorpay.lifecycle_bridge import (
     TestModePlanSku,
     TestModeSkuCatalog,
@@ -58,6 +59,17 @@ async def test_pg16_f64_razorpay_bridge_queue_idempotency_conflict_and_dispute()
         org_id, sub_id, bp_id, actor_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
         async with factory() as s:
             s.add(Organization(id=org_id, name=f"F64 Org {tag}"))
+            s.add(
+                SystemBillingPrincipal(
+                    id=actor_id,
+                    principal_type="razorpay_test_bridge_worker",
+                    designated_role="razorpay_test_bridge_worker",
+                    environment="test",
+                    status="active",
+                    description=f"F64 test bridge principal {tag}",
+                    created_by="pg16_test_fixture",
+                )
+            )
             await s.flush()
             s.add(
                 Subscription(
@@ -371,6 +383,17 @@ async def test_pg16_f643_ingress_to_leased_worker_end_to_end() -> None:
         org_id, sub_id, bp_id, actor_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
         async with factory() as s:
             s.add(Organization(id=org_id, name=f"F643 Org {tag}"))
+            s.add(
+                SystemBillingPrincipal(
+                    id=actor_id,
+                    principal_type="razorpay_test_bridge_worker",
+                    designated_role="razorpay_test_bridge_worker",
+                    environment="test",
+                    status="active",
+                    description=f"F643 test bridge principal {tag}",
+                    created_by="pg16_test_fixture",
+                )
+            )
             await s.flush()
             s.add(
                 Subscription(
@@ -629,6 +652,17 @@ async def test_pg16_f644_normal_run_worker_bootstrap_processes_staged_event() ->
         org_id, sub_id, bp_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
         async with factory() as s:
             s.add(Organization(id=org_id, name=f"F644 Org {tag}"))
+            s.add(
+                SystemBillingPrincipal(
+                    id=actor_id,
+                    principal_type="razorpay_test_bridge_worker",
+                    designated_role="razorpay_test_bridge_worker",
+                    environment="test",
+                    status="active",
+                    description=f"F644 test bridge principal {tag}",
+                    created_by="pg16_test_fixture",
+                )
+            )
             await s.flush()
             s.add(
                 Subscription(
@@ -870,5 +904,149 @@ async def test_pg16_f6441_org_member_actor_cannot_execute_lifecycle_mutations() 
                 )
             ).scalar_one()
             assert ev_count == 0
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_pg16_f6442_system_billing_principal_security_and_revocation() -> None:
+    """Real PG16 verification of persisted system_billing_principals:
+    - Active test principal succeeds.
+    - Missing / random non-member UUID fails closed.
+    - Revoked principal fails closed immediately without restart.
+    - Wrong role & wrong environment fail closed.
+    - RLS / privilege matrix: anon, authenticated, aptlyst_app have ZERO access;
+      aptlyst_billing has SELECT-only (cannot INSERT/UPDATE/DELETE).
+    """
+    from app.services.billing.razorpay.lifecycle_bridge import (
+        RazorpayBridgeActorAuthorizationError,
+        verify_trusted_bridge_actor,
+    )
+
+    engine = create_async_engine(POSTGRES_TEST_URL, future=True)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    tag = uuid.uuid4().hex[:8]
+    active_id = uuid.uuid4()
+    revoked_id = uuid.uuid4()
+    live_id = uuid.uuid4()
+    wrong_role_id = uuid.uuid4()
+    random_id = uuid.uuid4()
+    now = datetime.now(timezone.utc)
+
+    try:
+        async with factory() as s:
+            s.add_all(
+                [
+                    SystemBillingPrincipal(
+                        id=active_id,
+                        principal_type="razorpay_test_bridge_worker",
+                        designated_role="razorpay_test_bridge_worker",
+                        environment="test",
+                        status="active",
+                        description=f"Active test principal {tag}",
+                        created_by="pg16_test_fixture",
+                    ),
+                    SystemBillingPrincipal(
+                        id=live_id,
+                        principal_type="razorpay_test_bridge_worker",
+                        designated_role="razorpay_test_bridge_worker",
+                        environment="live",
+                        status="active",
+                        description=f"Live principal {tag}",
+                        created_by="pg16_test_fixture",
+                    ),
+                    SystemBillingPrincipal(
+                        id=wrong_role_id,
+                        principal_type="billing_lifecycle_worker",
+                        designated_role="billing_lifecycle_worker",
+                        environment="test",
+                        status="active",
+                        description=f"Wrong role principal {tag}",
+                        created_by="pg16_test_fixture",
+                    ),
+                ]
+            )
+            await s.commit()
+
+        # 1. Valid active test principal passes
+        async with factory() as s:
+            verified = await verify_trusted_bridge_actor(s, active_id)
+            assert verified.actor_user_id == active_id
+
+        # 2. Random non-member UUID fails closed
+        async with factory() as s:
+            with pytest.raises(RazorpayBridgeActorAuthorizationError, match="not registered"):
+                await verify_trusted_bridge_actor(s, random_id)
+
+        # 3. Wrong environment fails closed
+        async with factory() as s:
+            with pytest.raises(RazorpayBridgeActorAuthorizationError, match="environment"):
+                await verify_trusted_bridge_actor(s, live_id)
+
+        # 4. Wrong designated role fails closed
+        async with factory() as s:
+            with pytest.raises(RazorpayBridgeActorAuthorizationError, match="unauthorized role"):
+                await verify_trusted_bridge_actor(s, wrong_role_id)
+
+        # 5. Revocation takes effect immediately without restart
+        async with factory() as s:
+            await s.execute(
+                text(
+                    "UPDATE system_billing_principals "
+                    "SET status = 'revoked', revoked_at = :ts, revoked_by = 'pg16_test', "
+                    "revocation_reason = 'security_rotation' WHERE id = :id"
+                ),
+                {"ts": now, "id": active_id},
+            )
+            await s.commit()
+        async with factory() as s:
+            with pytest.raises(RazorpayBridgeActorAuthorizationError, match="revoked"):
+                await verify_trusted_bridge_actor(s, active_id)
+
+        # 6. Privilege matrix check (no broad access for anon/authenticated/aptlyst_app;
+        #    aptlyst_billing is strictly SELECT-only).
+        async with factory() as s:
+            for denied_role in ("anon", "authenticated", "aptlyst_app"):
+                exists = (
+                    await s.execute(
+                        text("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :r)"),
+                        {"r": denied_role},
+                    )
+                ).scalar_one()
+                if exists:
+                    for priv in ("SELECT", "INSERT", "UPDATE", "DELETE"):
+                        has_priv = (
+                            await s.execute(
+                                text(
+                                    "SELECT has_table_privilege(:r, 'public.system_billing_principals', :p)"
+                                ),
+                                {"r": denied_role, "p": priv},
+                            )
+                        ).scalar_one()
+                        assert has_priv is False, f"{denied_role} must not have {priv}"
+
+            billing_exists = (
+                await s.execute(
+                    text("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aptlyst_billing')")
+                )
+            ).scalar_one()
+            if billing_exists:
+                assert (
+                    await s.execute(
+                        text(
+                            "SELECT has_table_privilege('aptlyst_billing', 'public.system_billing_principals', 'SELECT')"
+                        )
+                    )
+                ).scalar_one() is True
+                for denied_priv in ("INSERT", "UPDATE", "DELETE"):
+                    assert (
+                        await s.execute(
+                            text(
+                                "SELECT has_table_privilege('aptlyst_billing', 'public.system_billing_principals', :p)"
+                            ),
+                            {"p": denied_priv},
+                        )
+                    ).scalar_one() is False, f"aptlyst_billing must not have {denied_priv}"
+        assert revoked_id != active_id
     finally:
         await engine.dispose()

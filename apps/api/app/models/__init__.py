@@ -26,6 +26,7 @@ MODEL_MODULE_NAMES: tuple[str, ...] = (
     "app.models.prepaid_session_pack_event",
     "app.models.byok_usage_record",
     "app.models.commercial_lifecycle",
+    "app.models.system_principal",
 )
 
 
