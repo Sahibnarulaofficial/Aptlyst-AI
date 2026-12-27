@@ -139,6 +139,14 @@ def test_idempotency_keys_deterministic_and_attempt_scoped() -> None:
         )
 
 
+def _clear_dispute_db() -> AsyncMock:
+    db = AsyncMock()
+    res = MagicMock()
+    res.scalar_one_or_none.return_value = None
+    db.execute = AsyncMock(return_value=res)
+    return db
+
+
 @pytest.mark.asyncio
 async def test_reserve_rejects_inactive_schedule_and_non_gemini() -> None:
     tenant = VerifiedTenantContext(organization_id=uuid.uuid4(), source="chatbot_owner_verified")
@@ -154,6 +162,7 @@ async def test_reserve_rejects_inactive_schedule_and_non_gemini() -> None:
             model_name="gemini-helium",
             schedule=CANDIDATE_GEMINI_HELIUM_SCHEDULE,
             reservation_micro_credits=1_000,
+            db=_clear_dispute_db(),
         )
 
     with pytest.raises(CreditCoordinatorError, match="restricted to 'gemini'"):
@@ -166,6 +175,7 @@ async def test_reserve_rejects_inactive_schedule_and_non_gemini() -> None:
             model_name="gemini-test-model",
             schedule=_active_test_schedule(),
             reservation_micro_credits=1_000,
+            db=_clear_dispute_db(),
         )
 
 
@@ -191,6 +201,7 @@ async def test_reserve_settle_release_overrun_and_uncertain_lifecycle() -> None:
         model_name="gemini-test-model",
         schedule=schedule,
         reservation_micro_credits=1_200_000,
+        db=_clear_dispute_db(),
     )
     assert handle.status == CoordinatorOutcomeStatus.RESERVED
     assert [(a.pool_type, a.reserved_micro_credits) for a in handle.allocations] == [
@@ -226,6 +237,7 @@ async def test_reserve_settle_release_overrun_and_uncertain_lifecycle() -> None:
         model_name="gemini-test-model",
         schedule=schedule,
         reservation_micro_credits=10_000,
+        db=_clear_dispute_db(),
     )
     over = await coord2.settle_turn(
         reservation=h2,
@@ -250,6 +262,7 @@ async def test_reserve_settle_release_overrun_and_uncertain_lifecycle() -> None:
         model_name="gemini-test-model",
         schedule=schedule,
         reservation_micro_credits=50_000,
+        db=_clear_dispute_db(),
     )
     quar = await coord3.settle_turn(reservation=h3, schedule=schedule, usage=None)
     assert isinstance(quar, CreditReconciliationResult)
@@ -298,6 +311,7 @@ async def test_f431_multi_pool_compensation_and_partial_failure_safety() -> None
             model_name="gemini-test-model",
             schedule=schedule,
             reservation_micro_credits=1_200_000,
+            db=_clear_dispute_db(),
         )
     assert c1.release_credits.await_count == 1
 
@@ -315,6 +329,7 @@ async def test_f431_multi_pool_compensation_and_partial_failure_safety() -> None
             model_name="gemini-test-model",
             schedule=schedule,
             reservation_micro_credits=1_200_000,
+            db=_clear_dispute_db(),
         )
     assert exc.value.reconciliation.reconciliation_required is True
     assert exc.value.reconciliation.retained_micro_credits == 1_000_000
@@ -333,6 +348,7 @@ async def test_f431_multi_pool_compensation_and_partial_failure_safety() -> None
         model_name="gemini-test-model",
         schedule=schedule,
         reservation_micro_credits=1_200_000,
+        db=_clear_dispute_db(),
     )
     c3.consume_credits = AsyncMock(side_effect=[MagicMock(), RuntimeError("consume lost")])
     res_settle = await coord3.settle_turn(
@@ -357,6 +373,7 @@ async def test_f431_multi_pool_compensation_and_partial_failure_safety() -> None
         model_name="gemini-test-model",
         schedule=schedule,
         reservation_micro_credits=1_200_000,
+        db=_clear_dispute_db(),
     )
     c4.release_credits = AsyncMock(side_effect=[MagicMock(), RuntimeError("release timeout")])
     res_rel = await coord4.release_on_definite_failure(reservation=h4)

@@ -90,6 +90,8 @@ async def execute_non_streaming_managed_gemini_turn(
     temperature: float = 0.7,
     max_tokens: int = 1000,
     timeout_seconds: float = 10.0,
+    db: object | None = None,
+    environment: str | None = None,
 ) -> ManagedTurnOutcome:
     """Execute one non-streaming managed-Gemini turn with full credit lifecycle safety."""
     if not entitlement.is_allowed or entitlement.mode != InferenceEntitlementMode.PAID_MANAGED_GEMINI:
@@ -124,6 +126,8 @@ async def execute_non_streaming_managed_gemini_turn(
             model_name=schedule.model_name,
             schedule=schedule,
             reservation_micro_credits=reservation_micro_credits,
+            db=db,
+            environment=environment,
         )
     except InsufficientCreditsError as exc:
         return ManagedTurnOutcome(
@@ -245,6 +249,8 @@ async def stream_managed_gemini_turn(
     temperature: float = 0.7,
     max_tokens: int = 1000,
     timeout_seconds: float = 10.0,
+    db: object | None = None,
+    environment: str | None = None,
 ) -> AsyncIterator[ManagedStreamEvent]:
     """Stream one managed-Gemini turn with strict reservation/settlement/cancel safety.
 
@@ -300,6 +306,8 @@ async def stream_managed_gemini_turn(
             model_name=schedule.model_name,
             schedule=schedule,
             reservation_micro_credits=reservation_micro_credits,
+            db=db,
+            environment=environment,
         )
     except InsufficientCreditsError as exc:
         yield ManagedStreamEvent(

@@ -265,30 +265,60 @@ class CreditCoordinator:
         model_name: str,
         schedule: CreditRateSchedule,
         reservation_micro_credits: int,
-        db: object | None = None,
+        db: object,
         environment: str | None = None,
     ) -> CreditReservationHandle:
         """Discover eligible accounts and reserve micro-credits (`included` -> `purchased`).
 
-        Stage F.6.3.2: resolves unresolved payment disputes authoritatively from
-        persisted DB state when `db` is provided (never trusts a caller-supplied
-        `dispute_frozen` boolean flag).
+        Stage F.6.3.3: `db` is MANDATORY — omitting or passing `None` fails closed
+        so no managed credit reservation can ever bypass authoritative dispute
+        verification against persisted PostgreSQL state.
         """
         if not isinstance(tenant, VerifiedTenantContext):
             raise CreditCoordinatorError("VerifiedTenantContext is required.")
-        if db is not None:
-            from app.services.billing.refunds_and_disputes import (
-                is_organization_dispute_frozen,
+        if db is None:
+            raise CreditCoordinatorError(
+                "Trusted database session context is required to verify dispute status."
             )
+        from app.config import settings, validate_deployment_environment
+        from app.services.billing.refunds_and_disputes import (
+            is_organization_dispute_frozen,
+        )
 
-            if await is_organization_dispute_frozen(
+        if environment is None:
+            try:
+                _, is_prod = validate_deployment_environment(
+                    getattr(settings, "environment", None)
+                )
+            except ValueError as exc:
+                raise CreditCoordinatorError(
+                    "Invalid deployment environment provenance; failing closed."
+                ) from exc
+            required_env = "live" if is_prod else "test"
+        else:
+            required_env = environment.strip().lower()
+            if required_env not in ("test", "live"):
+                raise CreditCoordinatorError(
+                    "Environment must be 'test' or 'live'; failing closed."
+                )
+
+        try:
+            frozen = await is_organization_dispute_frozen(
                 db,  # type: ignore[arg-type]
                 organization_id=tenant.organization_id,
-                environment=environment,
-            ):
-                raise CreditCoordinatorError(
-                    "Credit reservations are frozen while a payment dispute is unresolved."
-                )
+                environment=required_env,
+            )
+        except CreditCoordinatorError:
+            raise
+        except Exception as exc:
+            raise CreditCoordinatorError(
+                "Unable to verify payment dispute status; failing closed."
+            ) from exc
+
+        if frozen:
+            raise CreditCoordinatorError(
+                "Credit reservations are frozen while a payment dispute is unresolved."
+            )
         if not isinstance(billing_period_id, uuid.UUID):
             raise CreditCoordinatorError("billing_period_id must be a UUID.")
         _require_active_schedule(schedule, model_name)

@@ -367,7 +367,21 @@ async def test_credit_coordinator_blocks_dispute_frozen_reservation() -> None:
         output_rate_micros_per_million=2_500_000,
         is_active=True,
     )
-    # Authoritative DB dispute check blocks reservation (no caller-supplied boolean flag)
+    # Missing db context fails closed (cannot bypass dispute checks)
+    with pytest.raises(CreditCoordinatorError, match="database session"):
+        await coord.reserve_for_turn(
+            tenant=VerifiedTenantContext(organization_id=uuid.uuid4(), source="system_billing"),
+            billing_period_id=uuid.uuid4(),
+            generation_task_id=uuid.uuid4(),
+            attempt_number=1,
+            provider="gemini",
+            model_name="gemini-2.5-flash",
+            schedule=sched,
+            reservation_micro_credits=1000,
+            db=None,
+        )
+
+    # Authoritative DB dispute check blocks reservation
     dispute_db = AsyncMock()
     dispute_db.execute = AsyncMock(return_value=_scalar_result(uuid.uuid4()))
     with pytest.raises(CreditCoordinatorError, match="dispute"):

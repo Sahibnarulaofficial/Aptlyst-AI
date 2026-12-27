@@ -161,7 +161,29 @@ async def _verify_active_subscription_and_period(
         )
 
     sub = eligible[0]
+    from app.models.commercial_lifecycle import BillingDispute
+
     if any(getattr(s, "dispute_frozen", False) is True for s in all_subs):
+        raise SessionSubscriptionIneligibleError(
+            "New visitor conversations are paused while a payment dispute is unresolved."
+        )
+    try:
+        open_dispute = (
+            await db.execute(
+                select(BillingDispute.id)
+                .where(
+                    BillingDispute.organization_id == organization_id,
+                    BillingDispute.environment == required_sub_env,
+                    BillingDispute.status == "open",
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+    except Exception as exc:
+        raise SessionSubscriptionIneligibleError(
+            "Unable to verify payment dispute status; failing closed."
+        ) from exc
+    if open_dispute is not None:
         raise SessionSubscriptionIneligibleError(
             "New visitor conversations are paused while a payment dispute is unresolved."
         )

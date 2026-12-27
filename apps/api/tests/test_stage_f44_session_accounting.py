@@ -112,8 +112,8 @@ async def test_first_message_consumes_included_allowance_before_prepaid_pack() -
         consumed_sessions=1,
         status="active",
     )
-    # Sequence: conv, idempotency, active_session, bp, subs, allowance
-    db, added = _seq_db([[conv], [], [], [bp], [sub], [allowance]])
+    # Sequence: conv, idempotency, active_session, bp, subs, open_dispute, allowance
+    db, added = _seq_db([[conv], [], [], [bp], [sub], [], [allowance]])
 
     res = await record_visitor_message_session(
         db,
@@ -163,7 +163,7 @@ async def test_exhausted_included_uses_fifo_prepaid_pack_and_marks_exhausted() -
         status="active",
         purchased_at=_now() - timedelta(days=1),
     )
-    db, _ = _seq_db([[conv], [], [], [bp], [sub], [allowance], [pack_old, pack_new]])
+    db, _ = _seq_db([[conv], [], [], [bp], [sub], [], [allowance], [pack_old, pack_new]])
 
     res = await record_visitor_message_session(
         db,
@@ -252,7 +252,7 @@ async def test_exhausted_inactive_cross_tenant_idempotency_and_concurrency() -> 
     sub = _sub(org_id)
 
     # Exhausted monthly + no packs -> SessionAllowanceExhaustedError
-    db_ex, _ = _seq_db([[conv], [], [], [bp], [sub], [], []])
+    db_ex, _ = _seq_db([[conv], [], [], [bp], [sub], [], [], []])
     with pytest.raises(SessionAllowanceExhaustedError):
         await record_visitor_message_session(
             db_ex,
@@ -323,7 +323,7 @@ async def test_exhausted_inactive_cross_tenant_idempotency_and_concurrency() -> 
         status="active",
     )
     db_race, _ = _seq_db(
-        [[conv], [], [], [bp], [sub], [allowance]],
+        [[conv], [], [], [bp], [sub], [], [allowance]],
         flush_exc=IntegrityError("dup", {}, Exception("uq_conversation_sessions_single_active")),
     )
     with pytest.raises(SessionConcurrencyConflictError):

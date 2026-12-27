@@ -1018,6 +1018,7 @@ async def orchestrate_assistant_reply(
                 schedule=credit_rate_schedule,
                 reservation_micro_credits=reservation_micro_credits,
                 messages=context_messages,
+                db=db,
                 system_prompt=bounded_system_prompt,
                 temperature=settings.llm_temperature,
                 max_tokens=min(settings.llm_max_output_tokens, resolved_pricing.max_output_tokens),

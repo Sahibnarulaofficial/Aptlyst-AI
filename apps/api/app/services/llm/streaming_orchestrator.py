@@ -757,6 +757,7 @@ async def stream_assistant_reply(
                 temperature=settings.llm_temperature,
                 max_tokens=min(settings.llm_max_output_tokens, resolved_pricing.max_output_tokens),
                 timeout_seconds=settings.llm_timeout_seconds,
+                db=db,
             )
             async with contextlib.aclosing(m_iter) as stream:
                 async for item in stream:
