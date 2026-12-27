@@ -185,6 +185,7 @@ async def register_internal_billing_event(
     event: InternalBillingEvent,
     source: str,
     now: datetime | None = None,
+    commit: bool = True,
 ) -> EventRegistrationResult:
     """Durably register a supported `InternalBillingEvent` or detect replay/conflict."""
     clean_source = (source or "").strip()
@@ -220,7 +221,10 @@ async def register_internal_billing_event(
     )
     inserted_id = (await db.execute(insert_stmt)).scalar_one_or_none()
     if inserted_id is not None:
-        await db.commit()
+        if commit:
+            await db.commit()
+        else:
+            await db.flush()
         return EventRegistrationResult(
             outcome=EventRegistrationOutcome.REGISTERED,
             event_id=inserted_id,
@@ -260,7 +264,10 @@ async def register_internal_billing_event(
             )
         )
         await db.execute(conflict_stmt)
-        await db.commit()
+        if commit:
+            await db.commit()
+        else:
+            await db.flush()
         return EventRegistrationResult(
             outcome=EventRegistrationOutcome.CONFLICT,
             event_id=existing.id,
@@ -272,7 +279,10 @@ async def register_internal_billing_event(
     orig_status = existing.status
     orig_id = existing.id
     orig_lease_exp = existing.lease_expires_at
-    await db.commit()
+    if commit:
+        await db.commit()
+    else:
+        await db.flush()
 
     if orig_status == "applied":
         return EventRegistrationResult(

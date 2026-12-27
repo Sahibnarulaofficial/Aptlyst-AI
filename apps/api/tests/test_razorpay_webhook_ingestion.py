@@ -540,6 +540,7 @@ async def test_9_valid_event_persisted_with_signature_verified():
 @pytest.mark.asyncio
 async def test_10_duplicate_event_returns_200_without_duplicate_persistence():
     """10. Duplicate event returns HTTP 200 without duplicate persistence."""
+    payload_dict = make_razorpay_event_dict()
     event_id = "evt_rzp_duplicate_001"
     existing_event = BillingWebhookEvent(
         id=uuid.uuid4(),
@@ -550,14 +551,13 @@ async def test_10_duplicate_event_returns_200_without_duplicate_persistence():
         event_type="subscription.charged",
         status=WebhookProcessingStatus.processed,
         attempts=2,
-        payload={"dummy": "data"},
+        payload=payload_dict,
         signature_verified=True,
     )
 
     db_session = InMemoryRazorpayDbSession(initial_events=[existing_event])
     setup_db_override(db_session)
 
-    payload_dict = make_razorpay_event_dict()
     raw_bytes = json.dumps(payload_dict).encode("utf-8")
     sig = generate_razorpay_signature(raw_bytes)
 

@@ -525,6 +525,7 @@ async def open_payment_dispute(
     reason: str,
     idempotency_key: str,
     purchased_credit_accounts: list[CreditAccountRecord] | None = None,
+    commit: bool = True,
 ) -> BillingDispute:
     """Open an unresolved payment dispute using authoritative persisted frozen balances.
 
@@ -561,10 +562,12 @@ async def open_payment_dispute(
         )
     ).scalar_one_or_none()
     if sub is None or sub.organization_id != organization_id:
-        await db.rollback()
+        if commit:
+            await db.rollback()
         raise BillingLifecycleTenantError("Subscription not found for organization.")
     if (getattr(sub, "environment", "") or "").strip().lower() != clean_env:
-        await db.rollback()
+        if commit:
+            await db.rollback()
         raise BillingLifecycleTenantError("Environment mismatch on dispute creation.")
 
     # Derive authoritative frozen prepaid session balance from DB (never caller-supplied).
@@ -606,8 +609,11 @@ async def open_payment_dispute(
         idempotency_key=clean_idem,
     )
     db.add(dispute)
-    await db.commit()
-    await db.refresh(dispute)
+    if commit:
+        await db.commit()
+        await db.refresh(dispute)
+    else:
+        await db.flush()
     return dispute
 
 
@@ -617,6 +623,7 @@ async def resolve_payment_dispute(
     organization_id: uuid.UUID,
     dispute_id: uuid.UUID,
     outcome: Literal["won", "lost"],
+    commit: bool = True,
 ) -> BillingDispute:
     """Resolve an open dispute without resurrecting independently restricted subscriptions.
 
@@ -641,7 +648,10 @@ async def resolve_payment_dispute(
     if dispute is None:
         raise BillingLifecycleTenantError("Dispute not found for organization.")
     if dispute.status != "open":
-        await db.commit()
+        if commit:
+            await db.commit()
+        else:
+            await db.flush()
         return dispute
 
     pair = (
@@ -669,8 +679,11 @@ async def resolve_payment_dispute(
         sub.pending_plan_tier = None
         sub.pending_plan_effective_at = None
 
-    await db.commit()
-    await db.refresh(dispute)
+    if commit:
+        await db.commit()
+        await db.refresh(dispute)
+    else:
+        await db.flush()
     return dispute
 
 

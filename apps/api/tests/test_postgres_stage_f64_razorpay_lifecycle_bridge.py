@@ -335,3 +335,244 @@ async def test_pg16_f64_razorpay_bridge_queue_idempotency_conflict_and_dispute()
                 assert staged_pay_id == f"pay_act_{tag}"
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_pg16_f643_ingress_to_leased_worker_end_to_end() -> None:
+    """Real PG16 end-to-end test: verified ingress staging -> RazorpayWebhookWorker lease ->
+    bridge_staged_razorpay_event -> atomic commit into internal_billing_events / billing_disputes.
+    """
+    from app.services.billing.razorpay.lifecycle_bridge import register_razorpay_bridge_handlers
+    from app.services.billing.razorpay.webhook_engine import (
+        RazorpayWebhookDispatcher,
+        claim_next_razorpay_webhook_event,
+        execute_claimed_razorpay_webhook_event,
+    )
+    from app.services.billing.razorpay.webhook_ingress import ingest_razorpay_webhook_event
+    from app.workers.razorpay_webhook_worker import RazorpayWebhookWorker
+
+    engine = create_async_engine(POSTGRES_TEST_URL, future=True)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    tag = uuid.uuid4().hex[:8]
+    merchant = f"acc_f643_{tag}"
+    catalog = TestModeSkuCatalog(
+        plans={
+            "plan_test_starter": TestModePlanSku(
+                provider_plan_id="plan_test_starter",
+                plan_tier="starter",
+                expected_amount_minor_units=9900,
+                expected_currency="INR",
+            )
+        }
+    )
+
+    try:
+        now = datetime.now(timezone.utc)
+        org_id, sub_id, bp_id, actor_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+        async with factory() as s:
+            s.add(Organization(id=org_id, name=f"F643 Org {tag}"))
+            await s.flush()
+            s.add(
+                Subscription(
+                    id=sub_id,
+                    organization_id=org_id,
+                    provider="razorpay",
+                    provider_customer_id=f"cust_f643_{tag}",
+                    provider_subscription_id=f"sub_f643_{tag}",
+                    provider_plan_id="plan_test_starter",
+                    merchant_account_id=merchant,
+                    environment="test",
+                    plan_tier="starter",
+                    status=SubscriptionStatus.active,
+                    current_period_start=now - timedelta(days=1),
+                    current_period_end=now + timedelta(days=29),
+                )
+            )
+            await s.flush()
+            s.add(
+                OrganizationBillingPeriod(
+                    id=bp_id,
+                    organization_id=org_id,
+                    subscription_id=sub_id,
+                    plan_tier="starter",
+                    monthly_token_quota=0,
+                    period_start=now - timedelta(days=1),
+                    period_end=now + timedelta(days=29),
+                    is_active=True,
+                    is_blocked=False,
+                )
+            )
+            await s.commit()
+
+        dispatcher = RazorpayWebhookDispatcher()
+        register_razorpay_bridge_handlers(
+            dispatcher,
+            sku_catalog=catalog,
+            actor_user_id=actor_id,
+        )
+
+        # Stage 1: subscription.charged (renewal) via real ingest_razorpay_webhook_event
+        charged_payload = {
+            "entity": "event",
+            "account_id": merchant,
+            "event": "subscription.charged",
+            "contains": ["subscription", "payment"],
+            "created_at": int(now.timestamp()),
+            "payload": {
+                "subscription": {"entity": {"id": f"sub_f643_{tag}", "plan_id": "plan_test_starter"}},
+                "payment": {"entity": {"id": f"pay_f643_{tag}", "status": "captured", "amount": 9900, "currency": "INR"}},
+            },
+        }
+        # Stage 2: payment.dispute.created
+        disp_payload = {
+            "entity": "event",
+            "account_id": merchant,
+            "event": "payment.dispute.created",
+            "contains": ["subscription", "dispute"],
+            "created_at": int(now.timestamp()) + 1,
+            "payload": {
+                "subscription": {"entity": {"id": f"sub_f643_{tag}"}},
+                "dispute": {"entity": {"id": f"disp_f643_{tag}", "reason_code": "fraud"}},
+            },
+        }
+        # Stage 3: refund.processed (no persisted payment -> processed cleanly without auto-approval)
+        refund_payload = {
+            "entity": "event",
+            "account_id": merchant,
+            "event": "refund.processed",
+            "contains": ["refund"],
+            "created_at": int(now.timestamp()) + 2,
+            "payload": {"refund": {"entity": {"id": f"rfnd_f643_{tag}", "amount": 9900}}},
+        }
+        # Stage 4: unmapped event -> quarantined cleanly as unknown_event
+        unknown_payload = {
+            "entity": "event",
+            "account_id": merchant,
+            "event": "unknown.custom.event",
+            "contains": [],
+            "created_at": int(now.timestamp()) + 3,
+            "payload": {},
+        }
+
+        async with factory() as s:
+            for eid, ev_type, body in (
+                (f"evt_f643_chg_{tag}", "subscription.charged", charged_payload),
+                (f"evt_f643_dsp_{tag}", "payment.dispute.created", disp_payload),
+                (f"evt_f643_ref_{tag}", "refund.processed", refund_payload),
+                (f"evt_f643_unk_{tag}", "unknown.custom.event", unknown_payload),
+            ):
+                _, is_new = await ingest_razorpay_webhook_event(
+                    s,
+                    event_id=eid,
+                    event_type=ev_type,
+                    payload=body,
+                    merchant_account_id=merchant,
+                    environment="test",
+                )
+                assert is_new is True
+
+        # Process all 4 staged events through the real RazorpayWebhookWorker
+        worker = RazorpayWebhookWorker(
+            session_factory=factory,
+            dispatcher=dispatcher,
+            worker_id=f"worker_f643_{tag}",
+            environment="test",
+            merchant_account_id=merchant,
+            batch_size=10,
+        )
+        results = await worker.run_batch(max_count=10)
+        assert len(results) == 4
+        by_eid = {r.provider_event_id: r for r in results}
+        assert by_eid[f"evt_f643_chg_{tag}"].success is True
+        assert by_eid[f"evt_f643_chg_{tag}"].status.value == "processed"
+        assert by_eid[f"evt_f643_dsp_{tag}"].success is True
+        assert by_eid[f"evt_f643_dsp_{tag}"].status.value == "processed"
+        assert by_eid[f"evt_f643_ref_{tag}"].success is True
+        assert by_eid[f"evt_f643_ref_{tag}"].status.value == "processed"
+        assert by_eid[f"evt_f643_unk_{tag}"].success is False
+        assert by_eid[f"evt_f643_unk_{tag}"].status.value == "quarantined"
+        assert by_eid[f"evt_f643_unk_{tag}"].failure_category == "unknown_event"
+
+        # Verify persisted domain outcomes committed atomically with event status
+        async with factory() as s:
+            ev_count = (
+                await s.execute(
+                    text(
+                        "SELECT count(*) FROM internal_billing_events "
+                        "WHERE organization_id = :org AND event_type = 'subscription_renewed'"
+                    ),
+                    {"org": org_id},
+                )
+            ).scalar_one()
+            assert ev_count == 1
+            sub_frozen = (
+                await s.execute(
+                    text("SELECT dispute_frozen, dispute_status FROM subscriptions WHERE id = :id"),
+                    {"id": sub_id},
+                )
+            ).one()
+            assert sub_frozen[0] is True
+            assert sub_frozen[1] == "open"
+
+        # Lease-loss fencing test: stale worker must NOT mutate internal_billing_events
+        lease_eid = f"evt_f643_stale_{tag}"
+        stale_payload = {
+            "entity": "event",
+            "account_id": merchant,
+            "event": "payment.failed",
+            "contains": ["subscription"],
+            "created_at": int(now.timestamp()) + 10,
+            "payload": {"subscription": {"entity": {"id": f"sub_f643_{tag}"}}},
+        }
+        async with factory() as s:
+            await ingest_razorpay_webhook_event(
+                s,
+                event_id=lease_eid,
+                event_type="payment.failed",
+                payload=stale_payload,
+                merchant_account_id=merchant,
+                environment="test",
+            )
+        async with factory() as s:
+            claimed = await claim_next_razorpay_webhook_event(
+                s,
+                worker_id="stale_worker",
+                lease_duration_seconds=60,
+                environment="test",
+                now=now,
+            )
+            assert claimed is not None
+            assert claimed.provider_event_id == lease_eid
+            # Steal the lease in DB
+            await s.execute(
+                text(
+                    "UPDATE billing_webhook_events "
+                    "SET lease_token = :tok, locked_by = 'new_worker' "
+                    "WHERE id = :eid"
+                ),
+                {"tok": uuid.uuid4(), "eid": claimed.event_id},
+            )
+            await s.commit()
+
+        stale_res = await execute_claimed_razorpay_webhook_event(
+            session_factory=factory,
+            claimed=claimed,
+            handler=dispatcher.get_handler("payment.failed"),
+            expected_merchant_id=merchant,
+            expected_environment="test",
+        )
+        assert stale_res.success is False
+        assert stale_res.lease_lost is True
+        async with factory() as s:
+            failed_count = (
+                await s.execute(
+                    text(
+                        "SELECT count(*) FROM internal_billing_events "
+                        "WHERE organization_id = :org AND event_type = 'subscription_payment_failed'"
+                    ),
+                    {"org": org_id},
+                )
+            ).scalar_one()
+            assert failed_count == 0
+    finally:
+        await engine.dispose()

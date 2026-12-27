@@ -17,13 +17,24 @@ import pytest
 
 from app.services.billing.event_queue_service import EventRegistrationOutcome, EventRegistrationResult
 from app.services.billing.razorpay.lifecycle_bridge import (
+    BRIDGE_WORKER_EVENT_TYPES,
     RazorpayBridgeEnvironmentError,
     RazorpayBridgeTenantError,
     RazorpayBridgeValidationError,
     TestModeAddOnSku,
     TestModePlanSku,
     TestModeSkuCatalog,
+    bridge_staged_razorpay_event,
     bridge_verified_razorpay_webhook,
+    create_razorpay_bridge_worker_handler,
+    register_razorpay_bridge_handlers,
+)
+from app.services.billing.razorpay.webhook_engine import (
+    ClaimedWebhookEvent,
+    RazorpayPayloadValidationError,
+    RazorpayScopeMismatchError,
+    RazorpayWebhookDispatcher,
+    RazorpayWebhookReconciliationConflictError,
 )
 from app.services.billing.razorpay.webhook_ingress import RazorpayWebhookSignatureVerificationError
 
@@ -236,11 +247,28 @@ async def test_bridge_maps_activation_topup_pack_refund_and_replay() -> None:
         status="applied",
     )
 
+    def _fake_ingest(_db, *, event_id, event_type, payload, merchant_account_id, environment):
+        return (
+            SimpleNamespace(
+                id=uuid.uuid4(),
+                provider="razorpay",
+                merchant_account_id=merchant_account_id,
+                environment=environment,
+                provider_event_id=event_id,
+                event_type=event_type,
+                payload=payload,
+                signature_verified=True,
+                lease_token=None,
+                locked_by=None,
+            ),
+            True,
+        )
+
     with (
         patch("app.services.billing.razorpay.lifecycle_bridge.verify_razorpay_webhook_signature"),
         patch(
             "app.services.billing.razorpay.lifecycle_bridge.ingest_razorpay_webhook_event",
-            new=AsyncMock(return_value=(MagicMock(), True)),
+            new=AsyncMock(side_effect=_fake_ingest),
         ) as mock_ingest,
         patch(
             "app.services.billing.razorpay.lifecycle_bridge.register_internal_billing_event",
@@ -387,3 +415,138 @@ async def test_bridge_rejects_unmatched_tenant_and_non_test_subscription() -> No
                 actor_user_id=actor_id,
                 sku_catalog=_TEST_CATALOG,
             )
+
+
+def _make_claimed(
+    event_type: str,
+    *,
+    environment: str = "test",
+    signature_verified: bool = True,
+    provider_event_id: str = "evt_worker_1",
+    payload: dict | None = None,
+) -> ClaimedWebhookEvent:
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    return ClaimedWebhookEvent(
+        event_id=uuid.uuid4(),
+        provider="razorpay",
+        merchant_account_id="test_merchant",
+        environment=environment,
+        provider_event_id=provider_event_id,
+        event_type=event_type,
+        payload=payload
+        or {
+            "entity": "event",
+            "account_id": "test_merchant",
+            "id": provider_event_id,
+            "event": event_type,
+            "contains": ["payment"],
+            "created_at": 1766700000,
+            "payload": {},
+        },
+        attempts=0,
+        lease_token=uuid.uuid4(),
+        locked_by="worker_test_1",
+        lease_expires_at=now + timedelta(seconds=60),
+        received_at=now,
+        signature_verified=signature_verified,
+    )
+
+
+@pytest.mark.asyncio
+async def test_bridge_staged_event_checks_signature_env_and_lease_without_reverify() -> None:
+    actor_id = uuid.uuid4()
+    # Unverified staged event fails closed
+    with pytest.raises(RazorpayBridgeValidationError, match="unverified"):
+        await bridge_staged_razorpay_event(
+            AsyncMock(),
+            claimed_event=_make_claimed("subscription.charged", signature_verified=False),
+            actor_user_id=actor_id,
+            sku_catalog=_TEST_CATALOG,
+            commit=False,
+        )
+
+    # Non-test staged event fails closed
+    with pytest.raises(RazorpayBridgeEnvironmentError):
+        await bridge_staged_razorpay_event(
+            AsyncMock(),
+            claimed_event=_make_claimed("subscription.charged", environment="live"),
+            actor_user_id=actor_id,
+            sku_catalog=_TEST_CATALOG,
+            commit=False,
+        )
+
+    # Staged event trusts signature_verified=True + validates lease without calling verify_razorpay_webhook_signature
+    claimed = _make_claimed(
+        "refund.processed",
+        payload={
+            "entity": "event",
+            "account_id": "test_merchant",
+            "event": "refund.processed",
+            "contains": ["refund"],
+            "created_at": 1766700000,
+            "payload": {"refund": {"entity": {"id": "rfnd_1", "payment_id": "pay_missing"}}},
+        },
+    )
+    db = AsyncMock()
+    db.execute = AsyncMock(return_value=_scalar_result(None))
+    with (
+        patch(
+            "app.services.billing.razorpay.lifecycle_bridge.verify_razorpay_webhook_signature",
+            side_effect=AssertionError("Must not re-verify raw HMAC on staged event"),
+        ),
+        patch(
+            "app.services.billing.razorpay.lifecycle_bridge.assert_valid_worker_lease",
+            new=AsyncMock(),
+        ) as mock_lease,
+    ):
+        res = await bridge_staged_razorpay_event(
+            db,
+            claimed_event=claimed,
+            actor_user_id=actor_id,
+            sku_catalog=_TEST_CATALOG,
+            commit=False,
+        )
+    assert res.action == "deferred_unassociated_reconciliation"
+    mock_lease.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_worker_handler_registration_and_error_translation() -> None:
+    actor_id = uuid.uuid4()
+    dispatcher = RazorpayWebhookDispatcher()
+    register_razorpay_bridge_handlers(
+        dispatcher,
+        sku_catalog=_TEST_CATALOG,
+        actor_user_id=actor_id,
+    )
+    # Does not collide with agreement_handlers.py events
+    for legacy_ev in (
+        "subscription.authenticated",
+        "subscription.activated",
+        "subscription.updated",
+        "subscription.completed",
+    ):
+        assert not dispatcher.has_handler(legacy_ev)
+    for ev in BRIDGE_WORKER_EVENT_TYPES:
+        assert dispatcher.has_handler(ev)
+
+    handler = create_razorpay_bridge_worker_handler(
+        sku_catalog=_TEST_CATALOG,
+        actor_user_id=actor_id,
+    )
+    with patch(
+        "app.services.billing.razorpay.lifecycle_bridge.assert_valid_worker_lease",
+        new=AsyncMock(),
+    ):
+        with pytest.raises(RazorpayScopeMismatchError):
+            await handler(_make_claimed("subscription.charged", environment="live"), AsyncMock())
+
+        with pytest.raises(RazorpayPayloadValidationError):
+            await handler(_make_claimed("subscription.charged", signature_verified=False), AsyncMock())
+
+        db_missing = AsyncMock()
+        db_missing.execute = AsyncMock(return_value=_scalar_result(None))
+        with pytest.raises(RazorpayWebhookReconciliationConflictError):
+            await handler(_make_claimed("payment.failed"), db_missing)
