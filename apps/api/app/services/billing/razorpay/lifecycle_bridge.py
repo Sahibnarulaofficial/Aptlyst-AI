@@ -43,6 +43,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings, validate_deployment_environment
 from app.models.billing import OrganizationBillingPeriod
 from app.models.commercial_lifecycle import BillingDispute
+from app.models.organization import OrganizationMember
 from app.models.payment import BillingPayment, BillingWebhookEvent
 from app.models.subscription import Subscription
 from app.services.billing.event_queue_service import (
@@ -114,6 +115,88 @@ class RazorpayBridgeTenantError(RazorpayBridgeError):
 
 class RazorpayBridgeConfigurationError(RazorpayBridgeError):
     """Raised when test-mode bridge bootstrap configuration is missing or invalid."""
+
+
+class RazorpayBridgeActorAuthorizationError(RazorpayBridgeConfigurationError):
+    """Raised when the configured bridge system actor is missing, invalid, or unauthorized."""
+
+
+# Explicit subset of real ISO 4217 currency codes accepted in test-mode SKU catalogs.
+# Rejects arbitrary 3-letter strings like 'ZZZ', 'FOO', or 'XXX'.
+SUPPORTED_ISO_4217_CURRENCIES: frozenset[str] = frozenset({
+    "AED",
+    "AUD",
+    "CAD",
+    "EUR",
+    "GBP",
+    "INR",
+    "JPY",
+    "SGD",
+    "USD",
+})
+
+
+def _validate_iso_4217_currency(raw_currency: Any, context: str) -> str:
+    currency = str(raw_currency or "").strip().upper()
+    if currency not in SUPPORTED_ISO_4217_CURRENCIES:
+        raise RazorpayBridgeConfigurationError(
+            f"{context} expected_currency '{raw_currency}' is not a supported ISO 4217 currency code."
+        )
+    return currency
+
+
+@dataclass(frozen=True)
+class TrustedBillingBridgeActor:
+    """Server-verified system billing actor following VerifiedTenantContext.source='system_billing'."""
+
+    actor_user_id: uuid.UUID
+    source: Literal["system_billing"] = "system_billing"
+    designated_role: Literal["razorpay_test_bridge_worker"] = "razorpay_test_bridge_worker"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.actor_user_id, uuid.UUID) or self.actor_user_id == uuid.UUID(int=0):
+            raise RazorpayBridgeActorAuthorizationError(
+                "TrustedBillingBridgeActor requires a non-nil UUID."
+            )
+        if self.source != "system_billing":
+            raise RazorpayBridgeActorAuthorizationError(
+                "TrustedBillingBridgeActor source must be 'system_billing'."
+            )
+        if self.designated_role != "razorpay_test_bridge_worker":
+            raise RazorpayBridgeActorAuthorizationError(
+                "TrustedBillingBridgeActor designated_role must be 'razorpay_test_bridge_worker'."
+            )
+
+
+async def verify_trusted_bridge_actor(
+    db: AsyncSession,
+    actor: TrustedBillingBridgeActor | uuid.UUID,
+) -> TrustedBillingBridgeActor:
+    """Verify at runtime (never at import time) that the bridge actor is not an ordinary org member.
+
+    Repository schema note: Aptlyst AI has no persisted `service_principals` / `system_actors`
+    table and does not query `auth.users` across schemas from app roles. This guard reuses
+    the `source='system_billing'` convention and fails closed if the configured UUID belongs
+    to any ordinary `organization_members` row (member, admin, or owner).
+    """
+    trusted = (
+        actor
+        if isinstance(actor, TrustedBillingBridgeActor)
+        else TrustedBillingBridgeActor(actor_user_id=actor)
+    )
+    member_row = (
+        await db.execute(
+            select(OrganizationMember.user_id)
+            .where(OrganizationMember.user_id == trusted.actor_user_id)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if member_row is not None:
+        raise RazorpayBridgeActorAuthorizationError(
+            "Configured bridge system actor belongs to an ordinary organization member "
+            "and cannot be elevated for system billing operations."
+        )
+    return trusted
 
 
 AGREEMENT_OWNED_EVENT_TYPES: frozenset[str] = frozenset({
@@ -437,7 +520,11 @@ async def bridge_staged_razorpay_event(
             detail="Verified refund event durably staged with resolved payment provenance; support approval required.",
         )
 
-    # 2. Resolve authoritative persisted test-mode subscription & billing period.
+    # 2. Validate actor is not an ordinary organization member before any lifecycle mutation.
+    if event_name not in ("refund.created", "refund.processed", "refund.failed"):
+        await verify_trusted_bridge_actor(db, actor_user_id)
+
+    # 3. Resolve authoritative persisted test-mode subscription & billing period.
     if _resolved_provenance is not None:
         sub, period = _resolved_provenance
     else:
@@ -837,6 +924,8 @@ def create_razorpay_bridge_worker_handler(
             )
         except RazorpayBridgeEnvironmentError as exc:
             raise RazorpayScopeMismatchError(str(exc)) from exc
+        except RazorpayBridgeActorAuthorizationError as exc:
+            raise RazorpayScopeMismatchError(str(exc)) from exc
         except RazorpayBridgeValidationError as exc:
             raise RazorpayPayloadValidationError(str(exc)) from exc
         except RazorpayBridgeTenantError as exc:
@@ -945,11 +1034,9 @@ def load_test_mode_sku_catalog_from_json(raw_json: str | None) -> TestModeSkuCat
             raise RazorpayBridgeConfigurationError(
                 f"Plan '{plan_id}' expected_amount_minor_units must be a positive integer."
             )
-        currency = str(entry.get("expected_currency") or "").strip().upper()
-        if len(currency) != 3 or not currency.isalpha():
-            raise RazorpayBridgeConfigurationError(
-                f"Plan '{plan_id}' expected_currency must be a 3-letter ISO code."
-            )
+        currency = _validate_iso_4217_currency(
+            entry.get("expected_currency"), f"Plan '{plan_id}'"
+        )
         plans[plan_id] = TestModePlanSku(
             provider_plan_id=plan_id,
             plan_tier=tier,  # type: ignore[arg-type]
@@ -976,11 +1063,9 @@ def load_test_mode_sku_catalog_from_json(raw_json: str | None) -> TestModeSkuCat
             raise RazorpayBridgeConfigurationError(
                 f"Addon '{sku_code}' expected_amount_minor_units must be a positive integer."
             )
-        currency = str(entry.get("expected_currency") or "").strip().upper()
-        if len(currency) != 3 or not currency.isalpha():
-            raise RazorpayBridgeConfigurationError(
-                f"Addon '{sku_code}' expected_currency must be a 3-letter ISO code."
-            )
+        currency = _validate_iso_4217_currency(
+            entry.get("expected_currency"), f"Addon '{sku_code}'"
+        )
         top_up_micros: int | None = None
         pack_qty: int | None = None
         if sku_type == "credit_top_up":

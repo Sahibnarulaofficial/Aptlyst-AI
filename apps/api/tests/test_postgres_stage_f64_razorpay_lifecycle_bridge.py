@@ -732,3 +732,143 @@ async def test_pg16_f644_normal_run_worker_bootstrap_processes_staged_event() ->
             if existing is not None and getattr(existing, "_is_razorpay_test_bridge_handler", False):
                 default_razorpay_dispatcher.unregister(ev)
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_pg16_f6441_org_member_actor_cannot_execute_lifecycle_mutations() -> None:
+    """Real PG16 check: an ordinary OrganizationMember UUID configured as the bridge
+    system actor fails closed and is quarantined without writing internal_billing_events.
+    """
+    from app.models.organization import MemberRole, OrganizationMember
+    from app.services.billing.razorpay.lifecycle_bridge import register_razorpay_bridge_handlers
+    from app.services.billing.razorpay.webhook_engine import (
+        RazorpayWebhookDispatcher,
+        claim_next_razorpay_webhook_event,
+        execute_claimed_razorpay_webhook_event,
+    )
+    from app.services.billing.razorpay.webhook_ingress import ingest_razorpay_webhook_event
+
+    engine = create_async_engine(POSTGRES_TEST_URL, future=True)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    tag = uuid.uuid4().hex[:8]
+    merchant = f"acc_f6441_{tag}"
+    catalog = TestModeSkuCatalog(
+        plans={
+            "plan_test_starter": TestModePlanSku(
+                provider_plan_id="plan_test_starter",
+                plan_tier="starter",
+                expected_amount_minor_units=9900,
+                expected_currency="INR",
+            )
+        }
+    )
+    try:
+        now = datetime.now(timezone.utc)
+        org_id, sub_id, bp_id, org_member_id = (
+            uuid.uuid4(),
+            uuid.uuid4(),
+            uuid.uuid4(),
+            uuid.uuid4(),
+        )
+        async with factory() as s:
+            s.add(Organization(id=org_id, name=f"F6441 Org {tag}"))
+            await s.flush()
+            s.add(
+                OrganizationMember(
+                    organization_id=org_id,
+                    user_id=org_member_id,
+                    role=MemberRole.member,
+                )
+            )
+            s.add(
+                Subscription(
+                    id=sub_id,
+                    organization_id=org_id,
+                    provider="razorpay",
+                    provider_customer_id=f"cust_f6441_{tag}",
+                    provider_subscription_id=f"sub_f6441_{tag}",
+                    provider_plan_id="plan_test_starter",
+                    merchant_account_id=merchant,
+                    environment="test",
+                    plan_tier="starter",
+                    status=SubscriptionStatus.active,
+                    current_period_start=now - timedelta(days=1),
+                    current_period_end=now + timedelta(days=29),
+                )
+            )
+            await s.flush()
+            s.add(
+                OrganizationBillingPeriod(
+                    id=bp_id,
+                    organization_id=org_id,
+                    subscription_id=sub_id,
+                    plan_tier="starter",
+                    monthly_token_quota=0,
+                    period_start=now - timedelta(days=1),
+                    period_end=now + timedelta(days=29),
+                    is_active=True,
+                    is_blocked=False,
+                )
+            )
+            await s.commit()
+
+        event_id = f"evt_f6441_{tag}"
+        payload = {
+            "entity": "event",
+            "account_id": merchant,
+            "event": "subscription.charged",
+            "contains": ["subscription", "payment"],
+            "created_at": int(now.timestamp()),
+            "payload": {
+                "subscription": {"entity": {"id": f"sub_f6441_{tag}", "plan_id": "plan_test_starter"}},
+                "payment": {"entity": {"id": f"pay_f6441_{tag}", "status": "captured", "amount": 9900, "currency": "INR"}},
+            },
+        }
+        async with factory() as s:
+            await ingest_razorpay_webhook_event(
+                s,
+                event_id=event_id,
+                event_type="subscription.charged",
+                payload=payload,
+                merchant_account_id=merchant,
+                environment="test",
+            )
+
+        dispatcher = RazorpayWebhookDispatcher()
+        register_razorpay_bridge_handlers(
+            dispatcher,
+            sku_catalog=catalog,
+            actor_user_id=org_member_id,
+        )
+        async with factory() as s:
+            claimed = await claim_next_razorpay_webhook_event(
+                s,
+                worker_id=f"worker_f6441_{tag}",
+                lease_duration_seconds=60,
+                environment="test",
+                now=now,
+            )
+            assert claimed is not None
+            assert claimed.provider_event_id == event_id
+
+        res = await execute_claimed_razorpay_webhook_event(
+            session_factory=factory,
+            claimed=claimed,
+            handler=dispatcher.get_handler("subscription.charged"),
+            expected_merchant_id=merchant,
+            expected_environment="test",
+        )
+        assert res.success is False
+        assert res.status.value == "quarantined"
+        assert res.failure_category == "permanent_failure"
+
+        async with factory() as s:
+            ev_count = (
+                await s.execute(
+                    text("SELECT count(*) FROM internal_billing_events WHERE organization_id = :org"),
+                    {"org": org_id},
+                )
+            ).scalar_one()
+            assert ev_count == 0
+    finally:
+        await engine.dispose()

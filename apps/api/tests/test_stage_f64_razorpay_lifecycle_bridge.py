@@ -267,6 +267,10 @@ async def test_bridge_maps_activation_topup_pack_refund_and_replay() -> None:
     with (
         patch("app.services.billing.razorpay.lifecycle_bridge.verify_razorpay_webhook_signature"),
         patch(
+            "app.services.billing.razorpay.lifecycle_bridge.verify_trusted_bridge_actor",
+            new=AsyncMock(),
+        ),
+        patch(
             "app.services.billing.razorpay.lifecycle_bridge.ingest_razorpay_webhook_event",
             new=AsyncMock(side_effect=_fake_ingest),
         ) as mock_ingest,
@@ -775,3 +779,102 @@ def test_f644_cli_main_routes_through_run_worker() -> None:
     assert exc_info.value.code == 0
     mock_run_worker.assert_awaited_once()
     assert mock_run_worker.await_args.kwargs["run_once_only"] is True
+
+
+# =============================================================================
+# Stage F.6.4.4.1 — Trusted System Actor & ISO 4217 Currency Validation Tests
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_f6441_trusted_actor_rejects_org_member_and_bad_context() -> None:
+    from app.services.billing.razorpay.lifecycle_bridge import (
+        RazorpayBridgeActorAuthorizationError,
+        TrustedBillingBridgeActor,
+        verify_trusted_bridge_actor,
+    )
+
+    actor_id = uuid.uuid4()
+    # Nil UUID rejected
+    with pytest.raises(RazorpayBridgeActorAuthorizationError):
+        TrustedBillingBridgeActor(actor_user_id=uuid.UUID(int=0))
+
+    # Wrong source / role rejected
+    with pytest.raises(RazorpayBridgeActorAuthorizationError):
+        TrustedBillingBridgeActor(actor_user_id=actor_id, source="membership_verified")  # type: ignore[arg-type]
+    with pytest.raises(RazorpayBridgeActorAuthorizationError):
+        TrustedBillingBridgeActor(actor_user_id=actor_id, designated_role="admin")  # type: ignore[arg-type]
+
+    # Ordinary organization member rejected at runtime
+    db_member = AsyncMock()
+    db_member.execute = AsyncMock(return_value=_scalar_result(actor_id))
+    with pytest.raises(RazorpayBridgeActorAuthorizationError, match="ordinary organization member"):
+        await verify_trusted_bridge_actor(db_member, actor_id)
+
+    # Non-member designated system billing actor accepted
+    db_system = AsyncMock()
+    db_system.execute = AsyncMock(return_value=_scalar_result(None))
+    verified = await verify_trusted_bridge_actor(db_system, actor_id)
+    assert verified.actor_user_id == actor_id
+    assert verified.source == "system_billing"
+    assert verified.designated_role == "razorpay_test_bridge_worker"
+
+
+@pytest.mark.asyncio
+async def test_f6441_worker_handler_quarantines_unauthorized_org_member_actor() -> None:
+    from app.services.billing.razorpay.lifecycle_bridge import (
+        create_razorpay_bridge_worker_handler,
+    )
+
+    org_member_actor = uuid.uuid4()
+    handler = create_razorpay_bridge_worker_handler(
+        sku_catalog=_TEST_CATALOG,
+        actor_user_id=org_member_actor,
+    )
+    db_member = AsyncMock()
+    db_member.execute = AsyncMock(return_value=_scalar_result(org_member_actor))
+    with patch(
+        "app.services.billing.razorpay.lifecycle_bridge.assert_valid_worker_lease",
+        new=AsyncMock(),
+    ):
+        with pytest.raises(RazorpayScopeMismatchError, match="ordinary organization member"):
+            await handler(_make_claimed("payment.failed"), db_member)
+
+
+def test_f6441_iso_4217_currency_validation() -> None:
+    from app.services.billing.razorpay.lifecycle_bridge import (
+        RazorpayBridgeConfigurationError,
+        load_test_mode_sku_catalog_from_json,
+    )
+
+    for fake_currency in ("ZZZ", "FOO", "XXX", "BTC", "US", "123"):
+        bad_json = json.dumps(
+            {
+                "plans": {
+                    "plan_bad": {
+                        "provider_plan_id": "plan_bad",
+                        "plan_tier": "starter",
+                        "expected_amount_minor_units": 9900,
+                        "expected_currency": fake_currency,
+                    }
+                }
+            }
+        )
+        with pytest.raises(RazorpayBridgeConfigurationError, match="ISO 4217"):
+            load_test_mode_sku_catalog_from_json(bad_json)
+
+    for real_currency in ("INR", "USD", "EUR"):
+        ok_json = json.dumps(
+            {
+                "plans": {
+                    "plan_ok": {
+                        "provider_plan_id": "plan_ok",
+                        "plan_tier": "starter",
+                        "expected_amount_minor_units": 9900,
+                        "expected_currency": real_currency,
+                    }
+                }
+            }
+        )
+        parsed = load_test_mode_sku_catalog_from_json(ok_json)
+        assert parsed.plans["plan_ok"].expected_currency == real_currency
