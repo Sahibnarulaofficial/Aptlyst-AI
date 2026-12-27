@@ -752,6 +752,10 @@ class Settings(BaseSettings):
     razorpay_webhook_secret: SecretStr = Field(default=SecretStr(""))
     razorpay_pro_plan_id: str = ""
     razorpay_plan_currency: str = "USD"
+    # Razorpay Test-Mode Lifecycle Bridge Bootstrap (Stage F.6.4.4, strictly disabled by default)
+    razorpay_test_bridge_enabled: bool = False
+    razorpay_test_bridge_system_actor_id: str = ""
+    razorpay_test_bridge_sku_catalog_json: SecretStr = Field(default=SecretStr(""))
 
     # Worker Heartbeat & Queue Monitoring Thresholds (Stage 2J.4 / Stage 2K-C)
     worker_heartbeat_interval_seconds: float = Field(default=30.0, gt=0.0)

@@ -56,6 +56,10 @@ from app.models import register_all_models
 from app.models.subscription import WebhookProcessingStatus
 
 register_all_models()
+from app.services.billing.razorpay import agreement_handlers as _agreement_handlers  # noqa: F401
+from app.services.billing.razorpay.lifecycle_bridge import (
+    bootstrap_razorpay_test_bridge_handlers,
+)
 from app.services.billing.razorpay.webhook_engine import (
     DEFAULT_LEASE_DURATION_SECONDS,
     MAX_WEBHOOK_ATTEMPTS,
@@ -516,9 +520,21 @@ async def run_worker(
     if max_attempts is not None and max_attempts < 1:
         raise ValueError(f"max_attempts must be at least 1, got {max_attempts}")
 
+    target_dispatcher = dispatcher if dispatcher is not None else default_razorpay_dispatcher
+    if dispatcher is None:
+        effective_env = (
+            environment
+            if environment is not None
+            else getattr(settings, "razorpay_environment", None)
+        )
+        bootstrap_razorpay_test_bridge_handlers(
+            target_dispatcher,
+            environment=effective_env,
+        )
+
     worker = RazorpayWebhookWorker(
         session_factory=session_factory,
-        dispatcher=dispatcher,
+        dispatcher=target_dispatcher,
         poll_interval=poll_interval,
         batch_size=batch_size,
         max_attempts=max_attempts,

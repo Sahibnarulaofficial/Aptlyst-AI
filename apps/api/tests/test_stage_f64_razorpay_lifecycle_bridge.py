@@ -550,3 +550,228 @@ async def test_worker_handler_registration_and_error_translation() -> None:
         db_missing.execute = AsyncMock(return_value=_scalar_result(None))
         with pytest.raises(RazorpayWebhookReconciliationConflictError):
             await handler(_make_claimed("payment.failed"), db_missing)
+
+
+# =============================================================================
+# Stage F.6.4.4 — Centralized Worker Bootstrap & Bridge Registration Tests
+# =============================================================================
+
+_TEST_CATALOG_JSON = json.dumps(
+    {
+        "plans": {
+            "plan_test_starter": {
+                "provider_plan_id": "plan_test_starter",
+                "plan_tier": "starter",
+                "expected_amount_minor_units": 9900,
+                "expected_currency": "INR",
+            }
+        },
+        "addons": {
+            "sku_test_pack": {
+                "sku_code": "sku_test_pack",
+                "sku_type": "session_pack",
+                "expected_amount_minor_units": 4000,
+                "expected_currency": "INR",
+                "session_pack_quantity": 25,
+            }
+        },
+    }
+)
+
+
+def _bridge_settings(
+    *,
+    enabled: bool = True,
+    env: str = "development",
+    rzp_env: str = "test",
+    actor_id: str | None = None,
+    catalog_json: str = _TEST_CATALOG_JSON,
+):
+    from pydantic import SecretStr
+
+    return SimpleNamespace(
+        environment=env,
+        razorpay_environment=rzp_env,
+        razorpay_test_bridge_enabled=enabled,
+        razorpay_test_bridge_system_actor_id=(
+            actor_id if actor_id is not None else str(uuid.uuid4())
+        ),
+        razorpay_test_bridge_sku_catalog_json=SecretStr(catalog_json),
+        validate_webhook_worker_configuration=lambda: None,
+    )
+
+
+def _cleanup_bridge_handlers(dispatcher: RazorpayWebhookDispatcher) -> None:
+    for ev in BRIDGE_WORKER_EVENT_TYPES:
+        existing = dispatcher.get_handler(ev)
+        if existing is not None and getattr(existing, "_is_razorpay_test_bridge_handler", False):
+            dispatcher.unregister(ev)
+
+
+def test_f644_catalog_and_actor_validation_fail_closed() -> None:
+    from app.services.billing.razorpay.lifecycle_bridge import (
+        RazorpayBridgeConfigurationError,
+        load_test_mode_sku_catalog_from_json,
+        resolve_bridge_system_actor_id,
+    )
+
+    with pytest.raises(RazorpayBridgeConfigurationError):
+        resolve_bridge_system_actor_id("")
+    with pytest.raises(RazorpayBridgeConfigurationError):
+        resolve_bridge_system_actor_id("not-a-uuid")
+    with pytest.raises(RazorpayBridgeConfigurationError):
+        resolve_bridge_system_actor_id("00000000-0000-0000-0000-000000000000")
+    valid_actor = uuid.uuid4()
+    assert resolve_bridge_system_actor_id(str(valid_actor)) == valid_actor
+
+    with pytest.raises(RazorpayBridgeConfigurationError):
+        load_test_mode_sku_catalog_from_json("")
+    with pytest.raises(RazorpayBridgeConfigurationError):
+        load_test_mode_sku_catalog_from_json("{invalid")
+    with pytest.raises(RazorpayBridgeConfigurationError):
+        load_test_mode_sku_catalog_from_json("{}")
+    with pytest.raises(RazorpayBridgeConfigurationError):
+        load_test_mode_sku_catalog_from_json(
+            json.dumps({"plans": {"p1": {"provider_plan_id": "p2", "plan_tier": "starter", "expected_amount_minor_units": 100, "expected_currency": "INR"}}})
+        )
+    parsed = load_test_mode_sku_catalog_from_json(_TEST_CATALOG_JSON)
+    assert "plan_test_starter" in parsed.plans
+    assert "sku_test_pack" in parsed.addons
+
+
+def test_f644_bootstrap_disabled_live_rejected_idempotent_and_no_agreement_collision() -> None:
+    from app.services.billing.razorpay import agreement_handlers as _ah  # noqa: F401
+    from app.services.billing.razorpay.lifecycle_bridge import (
+        AGREEMENT_OWNED_EVENT_TYPES,
+        RazorpayBridgeConfigurationError,
+        bootstrap_razorpay_test_bridge_handlers,
+    )
+    from app.services.billing.razorpay.webhook_engine import default_razorpay_dispatcher
+
+    # Disabled: registers nothing
+    d_disabled = RazorpayWebhookDispatcher()
+    assert (
+        bootstrap_razorpay_test_bridge_handlers(
+            d_disabled,
+            environment="test",
+            settings_obj=_bridge_settings(enabled=False),
+        )
+        is False
+    )
+    for ev in BRIDGE_WORKER_EVENT_TYPES:
+        assert not d_disabled.has_handler(ev)
+
+    # Live worker / production deployment: strictly rejected
+    d_live = RazorpayWebhookDispatcher()
+    with pytest.raises(RazorpayBridgeEnvironmentError):
+        bootstrap_razorpay_test_bridge_handlers(
+            d_live,
+            environment="live",
+            settings_obj=_bridge_settings(enabled=True, env="development", rzp_env="live"),
+        )
+    with pytest.raises(RazorpayBridgeEnvironmentError):
+        bootstrap_razorpay_test_bridge_handlers(
+            d_live,
+            environment="test",
+            settings_obj=_bridge_settings(enabled=True, env="production", rzp_env="live"),
+        )
+
+    # Cannot override agreement-owned event types
+    with pytest.raises(RazorpayBridgeConfigurationError):
+        register_razorpay_bridge_handlers(
+            RazorpayWebhookDispatcher(),
+            sku_catalog=_TEST_CATALOG,
+            actor_user_id=uuid.uuid4(),
+            event_types=("subscription.activated",),
+        )
+
+    # Idempotent registration preserves agreement handlers
+    before_agreements = {
+        ev: default_razorpay_dispatcher.get_handler(ev) for ev in AGREEMENT_OWNED_EVENT_TYPES
+    }
+    try:
+        cfg = _bridge_settings(enabled=True)
+        assert bootstrap_razorpay_test_bridge_handlers(
+            default_razorpay_dispatcher, environment="test", settings_obj=cfg
+        ) is True
+        first_handler = default_razorpay_dispatcher.get_handler("subscription.charged")
+        assert first_handler is not None
+        assert bootstrap_razorpay_test_bridge_handlers(
+            default_razorpay_dispatcher, environment="test", settings_obj=cfg
+        ) is True
+        assert default_razorpay_dispatcher.get_handler("subscription.charged") is first_handler
+        for ev, orig in before_agreements.items():
+            assert orig is not None
+            assert default_razorpay_dispatcher.get_handler(ev) is orig
+    finally:
+        _cleanup_bridge_handlers(default_razorpay_dispatcher)
+
+
+@pytest.mark.asyncio
+async def test_f644_run_worker_and_cli_use_bootstrap_and_respect_custom_dispatcher() -> None:
+    from app.services.billing.razorpay.lifecycle_bridge import AGREEMENT_OWNED_EVENT_TYPES
+    from app.services.billing.razorpay.webhook_engine import default_razorpay_dispatcher
+    from app.workers import razorpay_webhook_worker as rww
+
+    _cleanup_bridge_handlers(default_razorpay_dispatcher)
+    fake_worker_instance = MagicMock()
+    fake_worker_instance.run_once = AsyncMock(return_value=0)
+    fake_worker_instance.worker_id = "w_test"
+
+    try:
+        # 1. Normal run_worker() with bridge enabled registers handlers on default dispatcher
+        cfg_on = _bridge_settings(enabled=True)
+        with (
+            patch("app.services.billing.razorpay.lifecycle_bridge.settings", cfg_on),
+            patch.object(rww, "settings", cfg_on),
+            patch.object(rww, "setup_signal_handlers"),
+            patch.object(rww, "RazorpayWebhookWorker", return_value=fake_worker_instance) as mock_cls,
+        ):
+            rc = await rww.run_worker(
+                run_once_only=True,
+                session_factory=lambda: AsyncMock(),
+                environment="test",
+                merchant_account_id="test_merchant",
+            )
+            assert rc == 0
+            used_dispatcher = mock_cls.call_args.kwargs["dispatcher"]
+            assert used_dispatcher is default_razorpay_dispatcher
+            for ev in BRIDGE_WORKER_EVENT_TYPES:
+                assert used_dispatcher.has_handler(ev)
+            for ag_ev in AGREEMENT_OWNED_EVENT_TYPES:
+                assert used_dispatcher.has_handler(ag_ev)
+
+        # 2. Custom dispatcher injection is NOT mutated by bootstrap
+        custom_dispatcher = RazorpayWebhookDispatcher()
+        with (
+            patch("app.services.billing.razorpay.lifecycle_bridge.settings", cfg_on),
+            patch.object(rww, "settings", cfg_on),
+            patch.object(rww, "setup_signal_handlers"),
+            patch.object(rww, "RazorpayWebhookWorker", return_value=fake_worker_instance) as mock_cls,
+        ):
+            await rww.run_worker(
+                run_once_only=True,
+                session_factory=lambda: AsyncMock(),
+                dispatcher=custom_dispatcher,
+                environment="test",
+                merchant_account_id="test_merchant",
+            )
+            assert mock_cls.call_args.kwargs["dispatcher"] is custom_dispatcher
+            for ev in BRIDGE_WORKER_EVENT_TYPES:
+                assert not custom_dispatcher.has_handler(ev)
+
+    finally:
+        _cleanup_bridge_handlers(default_razorpay_dispatcher)
+
+
+def test_f644_cli_main_routes_through_run_worker() -> None:
+    from app.workers import razorpay_webhook_worker as rww
+
+    with (
+        patch.object(rww, "run_worker", new=AsyncMock(return_value=0)) as mock_run_worker,
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        rww.main(["--once"])
+    assert exc_info.value.code == 0
+    mock_run_worker.assert_awaited_once()
+    assert mock_run_worker.await_args.kwargs["run_once_only"] is True

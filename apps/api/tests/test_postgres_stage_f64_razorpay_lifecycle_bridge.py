@@ -582,3 +582,153 @@ async def test_pg16_f643_ingress_to_leased_worker_end_to_end() -> None:
             assert failed_count == 0
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_pg16_f644_normal_run_worker_bootstrap_processes_staged_event() -> None:
+    """Real PG16 end-to-end test proving normal run_worker() startup (NO custom dispatcher,
+    NO manual handler registration) bootstraps the test-mode bridge and processes a staged event.
+    """
+    from types import SimpleNamespace
+    from pydantic import SecretStr
+
+    from app.services.billing.razorpay.lifecycle_bridge import BRIDGE_WORKER_EVENT_TYPES
+    from app.services.billing.razorpay.webhook_engine import default_razorpay_dispatcher
+    from app.services.billing.razorpay.webhook_ingress import ingest_razorpay_webhook_event
+    from app.workers import razorpay_webhook_worker as rww
+
+    engine = create_async_engine(POSTGRES_TEST_URL, future=True)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    tag = uuid.uuid4().hex[:8]
+    merchant = f"acc_f644_{tag}"
+    actor_id = uuid.uuid4()
+    catalog_json = json.dumps(
+        {
+            "plans": {
+                "plan_test_starter": {
+                    "provider_plan_id": "plan_test_starter",
+                    "plan_tier": "starter",
+                    "expected_amount_minor_units": 9900,
+                    "expected_currency": "INR",
+                }
+            }
+        }
+    )
+    cfg = SimpleNamespace(
+        environment="development",
+        razorpay_environment="test",
+        razorpay_merchant_account_id=merchant,
+        razorpay_test_bridge_enabled=True,
+        razorpay_test_bridge_system_actor_id=str(actor_id),
+        razorpay_test_bridge_sku_catalog_json=SecretStr(catalog_json),
+        validate_webhook_worker_configuration=lambda: None,
+    )
+
+    try:
+        now = datetime.now(timezone.utc)
+        org_id, sub_id, bp_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+        async with factory() as s:
+            s.add(Organization(id=org_id, name=f"F644 Org {tag}"))
+            await s.flush()
+            s.add(
+                Subscription(
+                    id=sub_id,
+                    organization_id=org_id,
+                    provider="razorpay",
+                    provider_customer_id=f"cust_f644_{tag}",
+                    provider_subscription_id=f"sub_f644_{tag}",
+                    provider_plan_id="plan_test_starter",
+                    merchant_account_id=merchant,
+                    environment="test",
+                    plan_tier="starter",
+                    status=SubscriptionStatus.active,
+                    current_period_start=now - timedelta(days=1),
+                    current_period_end=now + timedelta(days=29),
+                )
+            )
+            await s.flush()
+            s.add(
+                OrganizationBillingPeriod(
+                    id=bp_id,
+                    organization_id=org_id,
+                    subscription_id=sub_id,
+                    plan_tier="starter",
+                    monthly_token_quota=0,
+                    period_start=now - timedelta(days=1),
+                    period_end=now + timedelta(days=29),
+                    is_active=True,
+                    is_blocked=False,
+                )
+            )
+            await s.commit()
+
+        event_id = f"evt_f644_chg_{tag}"
+        payload = {
+            "entity": "event",
+            "account_id": merchant,
+            "event": "subscription.charged",
+            "contains": ["subscription", "payment"],
+            "created_at": int(now.timestamp()),
+            "payload": {
+                "subscription": {"entity": {"id": f"sub_f644_{tag}", "plan_id": "plan_test_starter"}},
+                "payment": {"entity": {"id": f"pay_f644_{tag}", "status": "captured", "amount": 9900, "currency": "INR"}},
+            },
+        }
+        async with factory() as s:
+            _, is_new = await ingest_razorpay_webhook_event(
+                s,
+                event_id=event_id,
+                event_type="subscription.charged",
+                payload=payload,
+                merchant_account_id=merchant,
+                environment="test",
+            )
+            assert is_new is True
+
+        # Ensure bridge handlers are NOT pre-registered manually before run_worker().
+        for ev in BRIDGE_WORKER_EVENT_TYPES:
+            existing = default_razorpay_dispatcher.get_handler(ev)
+            if existing is not None and getattr(existing, "_is_razorpay_test_bridge_handler", False):
+                default_razorpay_dispatcher.unregister(ev)
+
+        with (
+            patch("app.services.billing.razorpay.lifecycle_bridge.settings", cfg),
+            patch.object(rww, "settings", cfg),
+            patch.object(rww, "setup_signal_handlers"),
+        ):
+            rc = await rww.run_worker(
+                run_once_only=True,
+                session_factory=factory,
+                environment="test",
+                merchant_account_id=merchant,
+                batch_size=20,
+            )
+            assert rc == 0
+
+        async with factory() as s:
+            ev_status = (
+                await s.execute(
+                    text(
+                        "SELECT status::text FROM billing_webhook_events "
+                        "WHERE provider_event_id = :eid"
+                    ),
+                    {"eid": event_id},
+                )
+            ).scalar_one()
+            assert ev_status == "processed"
+            internal_count = (
+                await s.execute(
+                    text(
+                        "SELECT count(*) FROM internal_billing_events "
+                        "WHERE organization_id = :org AND event_type = 'subscription_renewed'"
+                    ),
+                    {"org": org_id},
+                )
+            ).scalar_one()
+            assert internal_count == 1
+    finally:
+        for ev in BRIDGE_WORKER_EVENT_TYPES:
+            existing = default_razorpay_dispatcher.get_handler(ev)
+            if existing is not None and getattr(existing, "_is_razorpay_test_bridge_handler", False):
+                default_razorpay_dispatcher.unregister(ev)
+        await engine.dispose()

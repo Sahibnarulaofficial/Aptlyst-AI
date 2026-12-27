@@ -33,13 +33,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import json
 from typing import Any, Literal
 import uuid
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
+from app.config import settings, validate_deployment_environment
 from app.models.billing import OrganizationBillingPeriod
 from app.models.commercial_lifecycle import BillingDispute
 from app.models.payment import BillingPayment, BillingWebhookEvent
@@ -109,6 +110,18 @@ class RazorpayBridgeValidationError(RazorpayBridgeError):
 
 class RazorpayBridgeTenantError(RazorpayBridgeError):
     """Raised when organization, subscription, or billing-period provenance fails."""
+
+
+class RazorpayBridgeConfigurationError(RazorpayBridgeError):
+    """Raised when test-mode bridge bootstrap configuration is missing or invalid."""
+
+
+AGREEMENT_OWNED_EVENT_TYPES: frozenset[str] = frozenset({
+    "subscription.authenticated",
+    "subscription.activated",
+    "subscription.updated",
+    "subscription.completed",
+})
 
 
 @dataclass(frozen=True)
@@ -857,7 +870,147 @@ def create_razorpay_bridge_worker_handler(
                 result.detail or f"Unsupported bridge event '{claimed.event_type}'."
             )
 
+    _handle_bridge_event._is_razorpay_test_bridge_handler = True  # type: ignore[attr-defined]
     return _handle_bridge_event  # type: ignore[return-value]
+
+
+def resolve_bridge_system_actor_id(raw_actor_id: str | None) -> uuid.UUID:
+    """Parse and validate an explicit non-nil trusted system actor UUID from config.
+
+    Never invents a UUID and never accepts empty, malformed, or nil identifiers.
+    """
+    clean = (raw_actor_id or "").strip() if isinstance(raw_actor_id, str) else ""
+    if not clean:
+        raise RazorpayBridgeConfigurationError(
+            "RAZORPAY_TEST_BRIDGE_SYSTEM_ACTOR_ID must be explicitly configured when test bridge is enabled."
+        )
+    try:
+        parsed = uuid.UUID(clean)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise RazorpayBridgeConfigurationError(
+            "RAZORPAY_TEST_BRIDGE_SYSTEM_ACTOR_ID must be a valid UUID string."
+        ) from exc
+    if parsed == uuid.UUID(int=0):
+        raise RazorpayBridgeConfigurationError(
+            "RAZORPAY_TEST_BRIDGE_SYSTEM_ACTOR_ID must not be the nil UUID."
+        )
+    return parsed
+
+
+def load_test_mode_sku_catalog_from_json(raw_json: str | None) -> TestModeSkuCatalog:
+    """Parse and strictly validate a test-only SKU catalog from JSON configuration.
+
+    Zero hardcoded production prices, currencies, top-up amounts, or session-pack sizes.
+    Fails closed on empty, malformed, or inconsistent catalog definitions.
+    """
+    clean = (raw_json or "").strip() if isinstance(raw_json, str) else ""
+    if not clean:
+        raise RazorpayBridgeConfigurationError(
+            "RAZORPAY_TEST_BRIDGE_SKU_CATALOG_JSON must be configured when test bridge is enabled."
+        )
+    try:
+        data = json.loads(clean)
+    except (ValueError, TypeError) as exc:
+        raise RazorpayBridgeConfigurationError(
+            "RAZORPAY_TEST_BRIDGE_SKU_CATALOG_JSON is not valid JSON."
+        ) from exc
+    if not isinstance(data, dict):
+        raise RazorpayBridgeConfigurationError(
+            "RAZORPAY_TEST_BRIDGE_SKU_CATALOG_JSON must be a JSON object."
+        )
+
+    raw_plans = data.get("plans") or {}
+    raw_addons = data.get("addons") or {}
+    if not isinstance(raw_plans, dict) or not isinstance(raw_addons, dict):
+        raise RazorpayBridgeConfigurationError(
+            "SKU catalog 'plans' and 'addons' must be JSON objects."
+        )
+
+    plans: dict[str, TestModePlanSku] = {}
+    for key, entry in raw_plans.items():
+        if not isinstance(entry, dict):
+            raise RazorpayBridgeConfigurationError(f"Plan entry '{key}' must be a JSON object.")
+        plan_id = str(entry.get("provider_plan_id") or "").strip()
+        if not plan_id or plan_id != str(key).strip():
+            raise RazorpayBridgeConfigurationError(
+                f"Plan entry key '{key}' must match non-empty 'provider_plan_id'."
+            )
+        tier = str(entry.get("plan_tier") or "").strip().lower()
+        if tier not in ("starter", "growth", "agency"):
+            raise RazorpayBridgeConfigurationError(
+                f"Plan '{plan_id}' has invalid plan_tier '{tier}'."
+            )
+        amount = entry.get("expected_amount_minor_units")
+        if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
+            raise RazorpayBridgeConfigurationError(
+                f"Plan '{plan_id}' expected_amount_minor_units must be a positive integer."
+            )
+        currency = str(entry.get("expected_currency") or "").strip().upper()
+        if len(currency) != 3 or not currency.isalpha():
+            raise RazorpayBridgeConfigurationError(
+                f"Plan '{plan_id}' expected_currency must be a 3-letter ISO code."
+            )
+        plans[plan_id] = TestModePlanSku(
+            provider_plan_id=plan_id,
+            plan_tier=tier,  # type: ignore[arg-type]
+            expected_amount_minor_units=amount,
+            expected_currency=currency,
+        )
+
+    addons: dict[str, TestModeAddOnSku] = {}
+    for key, entry in raw_addons.items():
+        if not isinstance(entry, dict):
+            raise RazorpayBridgeConfigurationError(f"Addon entry '{key}' must be a JSON object.")
+        sku_code = str(entry.get("sku_code") or "").strip()
+        if not sku_code or sku_code != str(key).strip():
+            raise RazorpayBridgeConfigurationError(
+                f"Addon entry key '{key}' must match non-empty 'sku_code'."
+            )
+        sku_type = str(entry.get("sku_type") or "").strip().lower()
+        if sku_type not in ("credit_top_up", "session_pack"):
+            raise RazorpayBridgeConfigurationError(
+                f"Addon '{sku_code}' has invalid sku_type '{sku_type}'."
+            )
+        amount = entry.get("expected_amount_minor_units")
+        if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
+            raise RazorpayBridgeConfigurationError(
+                f"Addon '{sku_code}' expected_amount_minor_units must be a positive integer."
+            )
+        currency = str(entry.get("expected_currency") or "").strip().upper()
+        if len(currency) != 3 or not currency.isalpha():
+            raise RazorpayBridgeConfigurationError(
+                f"Addon '{sku_code}' expected_currency must be a 3-letter ISO code."
+            )
+        top_up_micros: int | None = None
+        pack_qty: int | None = None
+        if sku_type == "credit_top_up":
+            raw_credits = entry.get("top_up_micro_credits")
+            if isinstance(raw_credits, bool) or not isinstance(raw_credits, int) or raw_credits <= 0:
+                raise RazorpayBridgeConfigurationError(
+                    f"Addon '{sku_code}' top_up_micro_credits must be a positive integer."
+                )
+            top_up_micros = raw_credits
+        else:
+            raw_qty = entry.get("session_pack_quantity")
+            if isinstance(raw_qty, bool) or not isinstance(raw_qty, int) or raw_qty <= 0:
+                raise RazorpayBridgeConfigurationError(
+                    f"Addon '{sku_code}' session_pack_quantity must be a positive integer."
+                )
+            pack_qty = raw_qty
+        addons[sku_code] = TestModeAddOnSku(
+            sku_code=sku_code,
+            sku_type=sku_type,  # type: ignore[arg-type]
+            expected_amount_minor_units=amount,
+            expected_currency=currency,
+            top_up_micro_credits=top_up_micros,
+            session_pack_quantity=pack_qty,
+        )
+
+    if not plans and not addons:
+        raise RazorpayBridgeConfigurationError(
+            "RAZORPAY_TEST_BRIDGE_SKU_CATALOG_JSON must define at least one plan or addon."
+        )
+    return TestModeSkuCatalog(plans=plans, addons=addons)
 
 
 def register_razorpay_bridge_handlers(
@@ -869,13 +1022,97 @@ def register_razorpay_bridge_handlers(
 ) -> RazorpayWebhookHandler:
     """Explicitly register test-mode bridge handlers onto a RazorpayWebhookDispatcher.
 
-    Never auto-registers with hardcoded prices or SKUs at import time.
+    Never auto-registers with hardcoded prices or SKUs at import time, and refuses
+    to overwrite the four agreement events owned by `agreement_handlers.py`.
     """
+    overlap = AGREEMENT_OWNED_EVENT_TYPES.intersection(event_types)
+    if overlap:
+        raise RazorpayBridgeConfigurationError(
+            f"Refusing to override agreement-owned event types: {sorted(overlap)}"
+        )
     target = dispatcher or default_razorpay_dispatcher
     handler = create_razorpay_bridge_worker_handler(
         sku_catalog=sku_catalog,
         actor_user_id=actor_user_id,
     )
     for event_type in event_types:
+        existing = target.get_handler(event_type)
+        if existing is not None and not getattr(existing, "_is_razorpay_test_bridge_handler", False):
+            raise RazorpayBridgeConfigurationError(
+                f"Refusing to overwrite non-bridge handler already registered for '{event_type}'."
+            )
         target.register(event_type, handler)
     return handler
+
+
+def bootstrap_razorpay_test_bridge_handlers(
+    dispatcher: RazorpayWebhookDispatcher | None = None,
+    *,
+    environment: str | None = None,
+    settings_obj: Any | None = None,
+) -> bool:
+    """Centralized, fail-closed worker bootstrap for Stage F.6.4 test-mode bridge handlers.
+
+    Returns:
+        True if bridge handlers are registered (or already registered idempotently),
+        False if `razorpay_test_bridge_enabled` is disabled.
+
+    Security invariants:
+    - Strictly disabled unless `razorpay_test_bridge_enabled` is True.
+    - Refuses registration in production deployments or when `environment != 'test'`.
+    - Requires explicit non-nil `razorpay_test_bridge_system_actor_id` UUID.
+    - Requires explicit validated `razorpay_test_bridge_sku_catalog_json` (no hardcoded prices/SKUs).
+    - Preserves all four `agreement_handlers.py` event types without collision.
+    - Idempotent across repeated worker initializations.
+    """
+    cfg = settings_obj if settings_obj is not None else settings
+    if not bool(getattr(cfg, "razorpay_test_bridge_enabled", False)):
+        return False
+
+    try:
+        _, is_prod = validate_deployment_environment(getattr(cfg, "environment", None))
+    except ValueError as exc:
+        raise RazorpayBridgeEnvironmentError(str(exc)) from exc
+
+    if is_prod:
+        raise RazorpayBridgeEnvironmentError(
+            "Test-mode Razorpay lifecycle bridge cannot be registered in production."
+        )
+
+    raw_env = (
+        environment
+        if environment is not None
+        else getattr(cfg, "razorpay_environment", None)
+    )
+    clean_env = (raw_env or "").strip().lower() if isinstance(raw_env, str) else ""
+    if clean_env != "test":
+        raise RazorpayBridgeEnvironmentError(
+            f"Test-mode Razorpay lifecycle bridge requires environment='test' (got '{raw_env}')."
+        )
+
+    actor_user_id = resolve_bridge_system_actor_id(
+        getattr(cfg, "razorpay_test_bridge_system_actor_id", "")
+    )
+    raw_catalog = getattr(cfg, "razorpay_test_bridge_sku_catalog_json", "")
+    raw_catalog_str = (
+        raw_catalog.get_secret_value()
+        if hasattr(raw_catalog, "get_secret_value")
+        else str(raw_catalog or "")
+    )
+    sku_catalog = load_test_mode_sku_catalog_from_json(raw_catalog_str)
+
+    target = dispatcher or default_razorpay_dispatcher
+    # Idempotency check: skip re-registering if every intended event already has a bridge handler.
+    if all(
+        getattr(target.get_handler(ev), "_is_razorpay_test_bridge_handler", False)
+        for ev in BRIDGE_WORKER_EVENT_TYPES
+    ):
+        return True
+
+    register_razorpay_bridge_handlers(
+        target,
+        sku_catalog=sku_catalog,
+        actor_user_id=actor_user_id,
+        event_types=BRIDGE_WORKER_EVENT_TYPES,
+    )
+    return True
