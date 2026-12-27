@@ -141,19 +141,17 @@ def _require_non_empty(value: str, field_name: str) -> str:
     return clean
 
 
-async def verify_support_operator(
+async def _validate_persisted_support_operator(
     db: AsyncSession,
     actor_user_id: uuid.UUID,
     *,
     required_roles: tuple[str, ...] = ("support_admin", "billing_operator"),
-) -> VerifiedSupportApproverContext:
-    """Verify a human support actor against persisted `public.support_operators`.
+) -> SupportOperator:
+    """Validate an already-authenticated human actor against persisted tables.
 
-    Security invariants:
-    - Rejects non-UUID / nil UUID.
-    - Rejects any UUID registered in `public.system_billing_principals` so the
-      Razorpay worker principal can never act as a human support operator.
-    - Rejects nonexistent, revoked, or under-privileged operators.
+    Returns the plain `SupportOperator` row — NEVER issues a sealed
+    `VerifiedSupportApproverContext`. Only `authenticate_and_verify_support_operator()`
+    may construct sealed contexts after Supabase JWT verification.
     """
     if not isinstance(actor_user_id, uuid.UUID) or actor_user_id == uuid.UUID(int=0):
         raise RefundAuthorizationError("Support operator user_id must be a non-nil UUID.")
@@ -183,12 +181,7 @@ async def verify_support_operator(
         raise RefundAuthorizationError(
             f"Support operator role '{operator.role}' is not authorized for this action."
         )
-    return VerifiedSupportApproverContext(
-        user_id=operator.user_id,
-        role=operator.role,  # type: ignore[arg-type]
-        source="server_verified_support",
-        _auth_seal=_SUPPORT_AUTH_PROVENANCE_TOKEN,
-    )
+    return operator
 
 
 async def authenticate_and_verify_support_operator(
@@ -197,11 +190,12 @@ async def authenticate_and_verify_support_operator(
     credentials: HTTPAuthorizationCredentials | None,
     required_roles: tuple[str, ...] = ("support_admin", "billing_operator"),
 ) -> VerifiedSupportApproverContext:
-    """Authenticate via existing Supabase JWT verification, then verify `support_operators`.
+    """SOLE trusted issuer of sealed `VerifiedSupportApproverContext` objects.
 
-    Derives human actor identity exclusively from the cryptographically verified JWT
-    (`app.auth.dependencies.get_current_user`), never from request bodies, query params,
-    arbitrary UUID arguments, or caller-constructed dataclasses.
+    Derives human actor identity exclusively from the cryptographically verified Supabase
+    JWT (`app.auth.dependencies.get_current_user`), validates the persisted active
+    `support_operators` record (and rejects worker principals), and issues the sealed
+    context only after both checks succeed.
     """
     try:
         current_user: CurrentUser = await get_current_user(credentials)
@@ -209,10 +203,16 @@ async def authenticate_and_verify_support_operator(
         raise RefundAuthorizationError(
             f"Support operator authentication failed ({exc.status_code})."
         ) from exc
-    return await verify_support_operator(
+    operator = await _validate_persisted_support_operator(
         db,
         current_user.id,
         required_roles=required_roles,
+    )
+    return VerifiedSupportApproverContext(
+        user_id=operator.user_id,
+        role=operator.role,  # type: ignore[arg-type]
+        source="server_verified_support",
+        _auth_seal=_SUPPORT_AUTH_PROVENANCE_TOKEN,
     )
 
 
@@ -284,9 +284,10 @@ async def create_support_refund_approval_verified(
     whose persisted `support_operators` record is re-verified immediately before mutation.
     """
     sealed = _assert_sealed_support_context(actor_user_id)
-    verified_actor = await verify_support_operator(
+    await _validate_persisted_support_operator(
         db, sealed.user_id, required_roles=required_roles
     )
+    verified_actor = sealed
     clean_reason = _require_non_empty(reason, "reason")
     clean_idem = _require_non_empty(idempotency_key, "idempotency_key")
     if refund_scope not in ("subscription", "purchased_credits", "session_pack"):
@@ -360,7 +361,8 @@ async def resolve_payment_dispute_by_support(
     whose persisted `support_operators` record is re-verified immediately before mutation.
     """
     sealed = _assert_sealed_support_context(actor_user_id)
-    verified_actor = await verify_support_operator(db, sealed.user_id)
+    await _validate_persisted_support_operator(db, sealed.user_id)
+    verified_actor = sealed
     clean_reason = _require_non_empty(reason, "reason")
     clean_idem = _require_non_empty(idempotency_key, "idempotency_key")
 

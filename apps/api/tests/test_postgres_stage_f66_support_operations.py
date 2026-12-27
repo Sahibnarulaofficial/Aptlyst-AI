@@ -34,6 +34,7 @@ from app.models.organization import MemberRole, Organization, OrganizationMember
 from app.models.subscription import Subscription, SubscriptionStatus
 from app.models.system_principal import SystemBillingPrincipal
 from app.services.billing.lifecycle_service import BillingLifecycleTenantError
+from app.services.billing import refunds_and_disputes as refunds_mod
 from app.services.billing.refunds_and_disputes import (
     RefundAuthorizationError,
     apply_approved_subscription_refund,
@@ -41,7 +42,6 @@ from app.services.billing.refunds_and_disputes import (
     create_support_refund_approval_verified,
     open_payment_dispute,
     resolve_payment_dispute_by_support,
-    verify_support_operator,
 )
 
 _TEST_JWT_SECRET = "f66_test_only_hs256_jwt_secret_32bytes!"
@@ -147,11 +147,15 @@ async def test_pg16_f66_support_operator_auth_approval_dispute_and_append_only_a
             )
             await s.commit()
 
-        # 1. Negative auth cases
+        # 1. Negative auth cases (including confirming bare-UUID verifier is removed)
+        assert not hasattr(refunds_mod, "verify_support_operator")
         async with factory() as s:
-            for bad_id in (uuid.UUID(int=0), unknown_id, revoked_id, worker_principal_id, member_id):
-                with pytest.raises(RefundAuthorizationError):
-                    await verify_support_operator(s, bad_id)
+            with patch("app.auth.dependencies.settings", _TEST_JWT_SETTINGS):
+                for bad_id in (uuid.UUID(int=0), unknown_id, revoked_id, worker_principal_id, member_id):
+                    with pytest.raises(RefundAuthorizationError):
+                        await authenticate_and_verify_support_operator(
+                            s, credentials=_bearer_for(bad_id, now=now)
+                        )
 
         # 2. Authorized support operator authenticates via real Supabase JWT verification
         async with factory() as s:
