@@ -18,8 +18,12 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import os
+from types import SimpleNamespace
+from unittest.mock import patch
 import uuid
 
+from fastapi.security import HTTPAuthorizationCredentials
+import jwt
 import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
@@ -33,11 +37,33 @@ from app.services.billing.lifecycle_service import BillingLifecycleTenantError
 from app.services.billing.refunds_and_disputes import (
     RefundAuthorizationError,
     apply_approved_subscription_refund,
+    authenticate_and_verify_support_operator,
     create_support_refund_approval_verified,
     open_payment_dispute,
     resolve_payment_dispute_by_support,
     verify_support_operator,
 )
+
+_TEST_JWT_SECRET = "f66_test_only_hs256_jwt_secret_32bytes!"
+_TEST_JWT_SETTINGS = SimpleNamespace(
+    supabase_jwt_algorithm="HS256",
+    supabase_jwt_audience="authenticated",
+    supabase_jwt_secret=_TEST_JWT_SECRET,
+)
+
+
+def _bearer_for(user_id: uuid.UUID, *, now: datetime) -> HTTPAuthorizationCredentials:
+    token = jwt.encode(
+        {
+            "sub": str(user_id),
+            "aud": "authenticated",
+            "role": "authenticated",
+            "exp": int((now + timedelta(hours=1)).timestamp()),
+        },
+        _TEST_JWT_SECRET,
+        algorithm="HS256",
+    )
+    return HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
 
 POSTGRES_TEST_URL = os.getenv("POSTGRES_TEST_URL")
 pytestmark = pytest.mark.skipif(
@@ -127,8 +153,12 @@ async def test_pg16_f66_support_operator_auth_approval_dispute_and_append_only_a
                 with pytest.raises(RefundAuthorizationError):
                     await verify_support_operator(s, bad_id)
 
-        # 2. Authorized support operator creates refund approval + immutable audit log
+        # 2. Authorized support operator authenticates via real Supabase JWT verification
         async with factory() as s:
+            with patch("app.auth.dependencies.settings", _TEST_JWT_SETTINGS):
+                support_ctx = await authenticate_and_verify_support_operator(
+                    s, credentials=_bearer_for(support_id, now=now)
+                )
             approval = await create_support_refund_approval_verified(
                 s,
                 organization_id=org_a,
@@ -137,7 +167,7 @@ async def test_pg16_f66_support_operator_auth_approval_dispute_and_append_only_a
                 requested_amount=9900,
                 approved_amount=9900,
                 reason="verified duplicate charge",
-                actor_user_id=support_id,
+                actor_user_id=support_ctx,
                 idempotency_key=f"f66_ref_{tag}",
             )
             assert approval.status == "approved"
@@ -152,7 +182,7 @@ async def test_pg16_f66_support_operator_auth_approval_dispute_and_append_only_a
                 requested_amount=9900,
                 approved_amount=9900,
                 reason="verified duplicate charge",
-                actor_user_id=support_id,
+                actor_user_id=support_ctx,
                 idempotency_key=f"f66_ref_{tag}",
             )
             assert replay.id == approval.id
@@ -189,7 +219,7 @@ async def test_pg16_f66_support_operator_auth_approval_dispute_and_append_only_a
                     organization_id=org_b,
                     dispute_id=dispute.id,
                     outcome="won",
-                    actor_user_id=support_id,
+                    actor_user_id=support_ctx,
                     reason="cross tenant attempt",
                     idempotency_key=f"f66_dres_bad_{tag}",
                 )
@@ -198,7 +228,7 @@ async def test_pg16_f66_support_operator_auth_approval_dispute_and_append_only_a
                 organization_id=org_a,
                 dispute_id=dispute.id,
                 outcome="won",
-                actor_user_id=support_id,
+                actor_user_id=support_ctx,
                 reason="evidence accepted",
                 idempotency_key=f"f66_dres_ok_{tag}",
             )
@@ -371,28 +401,52 @@ async def test_pg16_f661_legacy_create_support_refund_approval_cannot_bypass_per
             )
             await s.commit()
 
-        # Forged/unregistered, revoked, worker principal, org member, and role-escalated contexts
-        # MUST all fail closed with ZERO approvals or audit rows written.
-        forged_cases = [
-            ("unregistered", VerifiedSupportApproverContext(user_id=unregistered_id, role="support_admin")),
-            ("revoked", VerifiedSupportApproverContext(user_id=revoked_id, role="support_admin")),
-            ("worker", VerifiedSupportApproverContext(user_id=worker_id, role="support_admin")),
-            ("org_member", VerifiedSupportApproverContext(user_id=member_id, role="support_admin")),
-            ("role_escalation", VerifiedSupportApproverContext(user_id=billing_op_id, role="support_admin")),
-        ]
+        # 1. Constructing VerifiedSupportApproverContext directly MUST ALWAYS FAIL —
+        #    even with a genuine persisted support operator's UUID!
+        for bad_uid, bad_role in (
+            (billing_op_id, "billing_operator"),
+            (billing_op_id, "support_admin"),
+            (unregistered_id, "support_admin"),
+            (revoked_id, "support_admin"),
+            (worker_id, "support_admin"),
+            (member_id, "support_admin"),
+        ):
+            with pytest.raises(RefundAuthorizationError, match="Caller-constructed"):
+                VerifiedSupportApproverContext(user_id=bad_uid, role=bad_role)  # type: ignore[arg-type]
+
+        # 2. Raw UUIDs and missing/invalid JWTs MUST ALL FAIL with zero mutations.
         async with factory() as s:
-            for label, forged in forged_cases:
+            with pytest.raises(RefundAuthorizationError):
+                await create_support_refund_approval_verified(
+                    s,
+                    organization_id=org_id,
+                    refund_scope="subscription",
+                    target_id=sub_id,
+                    requested_amount=9900,
+                    approved_amount=9900,
+                    reason="raw_uuid_attempt",
+                    actor_user_id=billing_op_id,  # type: ignore[arg-type]
+                    idempotency_key=f"f661_raw_{tag}",
+                )
+            with patch("app.auth.dependencies.settings", _TEST_JWT_SETTINGS):
+                for bad_creds in (
+                    None,
+                    HTTPAuthorizationCredentials(scheme="Bearer", credentials="not.a.jwt"),
+                    _bearer_for(unregistered_id, now=now),
+                    _bearer_for(revoked_id, now=now),
+                    _bearer_for(worker_id, now=now),
+                    _bearer_for(member_id, now=now),
+                ):
+                    with pytest.raises(RefundAuthorizationError):
+                        await authenticate_and_verify_support_operator(
+                            s, credentials=bad_creds
+                        )
+                # Role escalation via JWT of real billing_operator requesting support_admin fails closed.
                 with pytest.raises(RefundAuthorizationError):
-                    await create_support_refund_approval(
+                    await authenticate_and_verify_support_operator(
                         s,
-                        organization_id=org_id,
-                        refund_scope="subscription",
-                        target_id=sub_id,
-                        requested_amount=9900,
-                        approved_amount=9900,
-                        reason=f"forged_{label}",
-                        approver=forged,
-                        idempotency_key=f"f661_forged_{label}_{tag}",
+                        credentials=_bearer_for(billing_op_id, now=now),
+                        required_roles=("support_admin",),
                     )
             assert (
                 await s.execute(
@@ -407,8 +461,13 @@ async def test_pg16_f661_legacy_create_support_refund_approval_cannot_bypass_per
                 )
             ).scalar_one() == 0
 
-            # Genuine persisted billing_operator claiming its actual role succeeds + writes audit log.
-            valid_ctx = VerifiedSupportApproverContext(user_id=billing_op_id, role="billing_operator")
+            # 3. Genuine JWT-authenticated persisted billing_operator succeeds + writes audit log.
+            with patch("app.auth.dependencies.settings", _TEST_JWT_SETTINGS):
+                valid_ctx = await authenticate_and_verify_support_operator(
+                    s,
+                    credentials=_bearer_for(billing_op_id, now=now),
+                    required_roles=("billing_operator",),
+                )
             approval = await create_support_refund_approval(
                 s,
                 organization_id=org_id,

@@ -31,13 +31,17 @@ Approved commercial policies & hardening enforced:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Literal
 import uuid
 
+from fastapi import HTTPException
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.auth.dependencies import CurrentUser, get_current_user
 
 from app.models.commercial_lifecycle import (
     BillingDispute,
@@ -77,19 +81,25 @@ class DisputeError(Exception):
 
 
 _ALLOWED_APPROVER_ROLES: frozenset[str] = frozenset({"support_admin", "billing_operator"})
+# Module-private provenance seal: callers cannot construct VerifiedSupportApproverContext
+# directly (even with a genuine persisted support operator UUID).
+_SUPPORT_AUTH_PROVENANCE_TOKEN: object = object()
 
 
 @dataclass(frozen=True)
 class VerifiedSupportApproverContext:
-    """Trusted server-side proof that an authorized support operator approved a refund.
+    """Sealed server-side proof of an authenticated, persisted support operator.
 
-    NEVER construct directly from untrusted client payloads or ordinary org roles.
+    Issued ONLY by `authenticate_and_verify_support_operator(...)` after verifying
+    the Supabase JWT via `app.auth.dependencies.get_current_user(...)` and checking
+    `public.support_operators`. Direct construction raises `RefundAuthorizationError`.
     """
 
     user_id: uuid.UUID
     role: Literal["support_admin", "billing_operator"]
     source: Literal["server_verified_support"] = "server_verified_support"
     requester_user_id: uuid.UUID | None = None
+    _auth_seal: object = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.user_id, uuid.UUID):
@@ -100,6 +110,22 @@ class VerifiedSupportApproverContext:
             )
         if self.source != "server_verified_support":
             raise RefundAuthorizationError("Invalid support approver provenance source.")
+        if self._auth_seal is not _SUPPORT_AUTH_PROVENANCE_TOKEN:
+            raise RefundAuthorizationError(
+                "Caller-constructed VerifiedSupportApproverContext is prohibited; "
+                "support identity must come from authenticate_and_verify_support_operator()."
+            )
+
+
+def _assert_sealed_support_context(actor: object) -> VerifiedSupportApproverContext:
+    if (
+        not isinstance(actor, VerifiedSupportApproverContext)
+        or actor._auth_seal is not _SUPPORT_AUTH_PROVENANCE_TOKEN
+    ):
+        raise RefundAuthorizationError(
+            "Sealed VerifiedSupportApproverContext from server-side JWT authentication is required."
+        )
+    return actor
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -161,6 +187,32 @@ async def verify_support_operator(
         user_id=operator.user_id,
         role=operator.role,  # type: ignore[arg-type]
         source="server_verified_support",
+        _auth_seal=_SUPPORT_AUTH_PROVENANCE_TOKEN,
+    )
+
+
+async def authenticate_and_verify_support_operator(
+    db: AsyncSession,
+    *,
+    credentials: HTTPAuthorizationCredentials | None,
+    required_roles: tuple[str, ...] = ("support_admin", "billing_operator"),
+) -> VerifiedSupportApproverContext:
+    """Authenticate via existing Supabase JWT verification, then verify `support_operators`.
+
+    Derives human actor identity exclusively from the cryptographically verified JWT
+    (`app.auth.dependencies.get_current_user`), never from request bodies, query params,
+    arbitrary UUID arguments, or caller-constructed dataclasses.
+    """
+    try:
+        current_user: CurrentUser = await get_current_user(credentials)
+    except HTTPException as exc:
+        raise RefundAuthorizationError(
+            f"Support operator authentication failed ({exc.status_code})."
+        ) from exc
+    return await verify_support_operator(
+        db,
+        current_user.id,
+        required_roles=required_roles,
     )
 
 
@@ -224,15 +276,16 @@ async def create_support_refund_approval_verified(
     requested_amount: int,
     approved_amount: int,
     reason: str,
-    actor_user_id: uuid.UUID,
+    actor_user_id: VerifiedSupportApproverContext,
     idempotency_key: str,
     required_roles: tuple[str, ...] = ("support_admin", "billing_operator"),
 ) -> BillingRefundApproval:
-    """Create a refund approval ONLY after verifying persisted `support_operators` authority
-    and atomically writing an append-only `support_billing_audit_logs` entry.
+    """Create a refund approval ONLY for a sealed server-authenticated support operator
+    whose persisted `support_operators` record is re-verified immediately before mutation.
     """
+    sealed = _assert_sealed_support_context(actor_user_id)
     verified_actor = await verify_support_operator(
-        db, actor_user_id, required_roles=required_roles
+        db, sealed.user_id, required_roles=required_roles
     )
     clean_reason = _require_non_empty(reason, "reason")
     clean_idem = _require_non_empty(idempotency_key, "idempotency_key")
@@ -299,12 +352,15 @@ async def resolve_payment_dispute_by_support(
     organization_id: uuid.UUID,
     dispute_id: uuid.UUID,
     outcome: Literal["won", "lost"],
-    actor_user_id: uuid.UUID,
+    actor_user_id: VerifiedSupportApproverContext,
     reason: str,
     idempotency_key: str,
 ) -> BillingDispute:
-    """Resolve an open dispute with persisted support-operator auth and append-only audit."""
-    verified_actor = await verify_support_operator(db, actor_user_id)
+    """Resolve an open dispute ONLY for a sealed server-authenticated support operator
+    whose persisted `support_operators` record is re-verified immediately before mutation.
+    """
+    sealed = _assert_sealed_support_context(actor_user_id)
+    verified_actor = await verify_support_operator(db, sealed.user_id)
     clean_reason = _require_non_empty(reason, "reason")
     clean_idem = _require_non_empty(idempotency_key, "idempotency_key")
 
@@ -368,10 +424,7 @@ async def create_support_refund_approval(
     role against `public.support_operators` (and rejects worker principals) before
     writing the approval and atomic append-only audit log entry.
     """
-    if not isinstance(approver, VerifiedSupportApproverContext):
-        raise RefundAuthorizationError(
-            "VerifiedSupportApproverContext is required; raw approver IDs are not accepted."
-        )
+    sealed = _assert_sealed_support_context(approver)
     return await create_support_refund_approval_verified(
         db,
         organization_id=organization_id,
@@ -380,9 +433,9 @@ async def create_support_refund_approval(
         requested_amount=requested_amount,
         approved_amount=approved_amount,
         reason=reason,
-        actor_user_id=approver.user_id,
+        actor_user_id=sealed,
         idempotency_key=idempotency_key,
-        required_roles=(approver.role,),
+        required_roles=(sealed.role,),
     )
 
 

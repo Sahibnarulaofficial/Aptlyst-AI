@@ -62,9 +62,9 @@ from app.services.billing.plan_changes import (
     schedule_period_end_downgrade,
 )
 from app.services.billing.refunds_and_disputes import (
-    VerifiedSupportApproverContext,
     apply_approved_session_pack_refund,
     apply_approved_subscription_refund,
+    authenticate_and_verify_support_operator,
     create_support_refund_approval,
     open_payment_dispute,
     resolve_payment_dispute,
@@ -420,8 +420,33 @@ async def test_pg16_f63_reversals_sessions_plans_refunds_and_disputes() -> None:
             assert eff == "starter"
 
         # 4. Support-approved session-pack refund & subscription refund + dispute open/won/lost
-        approver = VerifiedSupportApproverContext(user_id=actor_id, role="support_admin")
+        from types import SimpleNamespace as _SNS
+        from unittest.mock import patch as _patch
+        from fastapi.security import HTTPAuthorizationCredentials
+        import jwt as _pyjwt
+
+        _jwt_secret = "f63_test_only_hs256_jwt_secret_32bytes!"
+        _jwt_cfg = _SNS(
+            supabase_jwt_algorithm="HS256",
+            supabase_jwt_audience="authenticated",
+            supabase_jwt_secret=_jwt_secret,
+        )
+        _tok = _pyjwt.encode(
+            {
+                "sub": str(actor_id),
+                "aud": "authenticated",
+                "role": "authenticated",
+                "exp": int((now + timedelta(hours=1)).timestamp()),
+            },
+            _jwt_secret,
+            algorithm="HS256",
+        )
+        _creds = HTTPAuthorizationCredentials(scheme="Bearer", credentials=_tok)
         async with factory() as s:
+            with _patch("app.auth.dependencies.settings", _jwt_cfg):
+                approver = await authenticate_and_verify_support_operator(
+                    s, credentials=_creds
+                )
             ap_pack = await create_support_refund_approval(
                 s,
                 organization_id=org_id,
