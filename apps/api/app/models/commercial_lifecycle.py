@@ -241,3 +241,117 @@ class BillingDispute(Base):
             name="ck_billing_disputes_reason_non_empty",
         ),
     )
+
+
+class SupportOperator(Base):
+    """Persisted, revocable human support operator identity (distinct from worker principals)."""
+
+    __tablename__ = "support_operators"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    role: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="active", server_default="active"
+    )
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    revoked_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    revocation_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint(
+            "user_id <> '00000000-0000-0000-0000-000000000000'::uuid",
+            name="ck_support_operators_non_nil_user_id",
+        ),
+        CheckConstraint(
+            "role IN ('support_admin', 'billing_operator')",
+            name="ck_support_operators_role",
+        ),
+        CheckConstraint(
+            "status IN ('active', 'revoked')",
+            name="ck_support_operators_status",
+        ),
+        CheckConstraint(
+            "(status = 'active' AND revoked_at IS NULL) OR "
+            "(status = 'revoked' AND revoked_at IS NOT NULL)",
+            name="ck_support_operators_revocation_state",
+        ),
+        CheckConstraint(
+            "length(trim(description)) > 0",
+            name="ck_support_operators_description_non_empty",
+        ),
+        CheckConstraint(
+            "length(trim(created_by)) > 0",
+            name="ck_support_operators_created_by_non_empty",
+        ),
+    )
+
+
+class SupportBillingAuditLog(Base):
+    """Append-only, tenant-safe audit record for support refund and dispute actions."""
+
+    __tablename__ = "support_billing_audit_logs"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    support_actor_user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), nullable=False
+    )
+    support_actor_role: Mapped[str] = mapped_column(String(32), nullable=False)
+    action: Mapped[str] = mapped_column(String(64), nullable=False)
+    decision: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    previous_state: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    resulting_state: Mapped[str] = mapped_column(String(64), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    reference_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "organization_id",
+            "idempotency_key",
+            name="uq_support_audit_org_idem",
+        ),
+        CheckConstraint(
+            "support_actor_role IN ('support_admin', 'billing_operator')",
+            name="ck_support_audit_role",
+        ),
+        CheckConstraint(
+            "decision IN ('pending_review', 'approved', 'rejected', "
+            "'awaiting_external_execution', 'completed', 'failed')",
+            name="ck_support_audit_decision",
+        ),
+        CheckConstraint(
+            "target_type IN ('subscription', 'purchased_credits', 'session_pack', "
+            "'dispute', 'refund_approval')",
+            name="ck_support_audit_target_type",
+        ),
+        CheckConstraint(
+            "length(trim(action)) > 0 AND length(trim(resulting_state)) > 0 "
+            "AND length(trim(reason)) > 0",
+            name="ck_support_audit_non_empty_text",
+        ),
+        Index(
+            "ix_support_billing_audit_logs_target",
+            "target_type",
+            "target_id",
+        ),
+    )

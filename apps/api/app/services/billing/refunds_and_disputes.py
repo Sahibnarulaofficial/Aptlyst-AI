@@ -39,9 +39,15 @@ import uuid
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.commercial_lifecycle import BillingDispute, BillingRefundApproval
+from app.models.commercial_lifecycle import (
+    BillingDispute,
+    BillingRefundApproval,
+    SupportBillingAuditLog,
+    SupportOperator,
+)
 from app.models.runtime_config_and_sessions import PrepaidSessionPack
 from app.models.subscription import Subscription, SubscriptionStatus
+from app.models.system_principal import SystemBillingPrincipal
 from app.services.billing.credit_ledger.client import CreditLedgerRPCClient
 from app.services.billing.credit_ledger.contract import (
     CreditAccountRecord,
@@ -107,6 +113,237 @@ def _require_non_empty(value: str, field_name: str) -> str:
     if not clean:
         raise BillingLifecycleValidationError(f"{field_name} must be non-empty.")
     return clean
+
+
+async def verify_support_operator(
+    db: AsyncSession,
+    actor_user_id: uuid.UUID,
+    *,
+    required_roles: tuple[str, ...] = ("support_admin", "billing_operator"),
+) -> VerifiedSupportApproverContext:
+    """Verify a human support actor against persisted `public.support_operators`.
+
+    Security invariants:
+    - Rejects non-UUID / nil UUID.
+    - Rejects any UUID registered in `public.system_billing_principals` so the
+      Razorpay worker principal can never act as a human support operator.
+    - Rejects nonexistent, revoked, or under-privileged operators.
+    """
+    if not isinstance(actor_user_id, uuid.UUID) or actor_user_id == uuid.UUID(int=0):
+        raise RefundAuthorizationError("Support operator user_id must be a non-nil UUID.")
+
+    sys_principal = (
+        await db.execute(
+            select(SystemBillingPrincipal.id)
+            .where(SystemBillingPrincipal.id == actor_user_id)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if sys_principal is not None:
+        raise RefundAuthorizationError(
+            "System billing worker principals cannot act as human support operators."
+        )
+
+    operator = (
+        await db.execute(
+            select(SupportOperator).where(SupportOperator.user_id == actor_user_id)
+        )
+    ).scalar_one_or_none()
+    if operator is None:
+        raise RefundAuthorizationError("Support operator is not registered.")
+    if operator.status != "active" or operator.revoked_at is not None:
+        raise RefundAuthorizationError("Support operator is revoked.")
+    if operator.role not in _ALLOWED_APPROVER_ROLES or operator.role not in required_roles:
+        raise RefundAuthorizationError(
+            f"Support operator role '{operator.role}' is not authorized for this action."
+        )
+    return VerifiedSupportApproverContext(
+        user_id=operator.user_id,
+        role=operator.role,  # type: ignore[arg-type]
+        source="server_verified_support",
+    )
+
+
+async def record_support_audit_log(
+    db: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    actor: VerifiedSupportApproverContext,
+    action: str,
+    decision: Literal[
+        "pending_review",
+        "approved",
+        "rejected",
+        "awaiting_external_execution",
+        "completed",
+        "failed",
+    ],
+    target_type: Literal[
+        "subscription",
+        "purchased_credits",
+        "session_pack",
+        "dispute",
+        "refund_approval",
+    ],
+    target_id: uuid.UUID,
+    previous_state: str | None,
+    resulting_state: str,
+    reason: str,
+    idempotency_key: str,
+    reference_id: str | None = None,
+) -> SupportBillingAuditLog:
+    """Append an immutable, tenant-safe support audit entry using PostgreSQL clock time."""
+    db_now = _ensure_utc((await db.execute(select(func.clock_timestamp()))).scalar_one())
+    entry = SupportBillingAuditLog(
+        id=uuid.uuid4(),
+        organization_id=organization_id,
+        support_actor_user_id=actor.user_id,
+        support_actor_role=actor.role,
+        action=_require_non_empty(action, "action"),
+        decision=decision,
+        target_type=target_type,
+        target_id=target_id,
+        previous_state=previous_state,
+        resulting_state=_require_non_empty(resulting_state, "resulting_state"),
+        reason=_require_non_empty(reason, "reason"),
+        reference_id=reference_id[:128] if reference_id else None,
+        idempotency_key=_require_non_empty(idempotency_key, "idempotency_key"),
+        created_at=db_now,
+    )
+    db.add(entry)
+    await db.flush()
+    return entry
+
+
+async def create_support_refund_approval_verified(
+    db: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    refund_scope: Literal["subscription", "purchased_credits", "session_pack"],
+    target_id: uuid.UUID,
+    requested_amount: int,
+    approved_amount: int,
+    reason: str,
+    actor_user_id: uuid.UUID,
+    idempotency_key: str,
+) -> BillingRefundApproval:
+    """Create a refund approval ONLY after verifying persisted `support_operators` authority
+    and atomically writing an append-only `support_billing_audit_logs` entry.
+    """
+    verified_actor = await verify_support_operator(db, actor_user_id)
+    clean_reason = _require_non_empty(reason, "reason")
+    clean_idem = _require_non_empty(idempotency_key, "idempotency_key")
+    if refund_scope not in ("subscription", "purchased_credits", "session_pack"):
+        raise BillingLifecycleValidationError(f"Unsupported refund_scope '{refund_scope}'.")
+    if approved_amount < 0 or requested_amount < 0 or approved_amount > requested_amount:
+        raise BillingLifecycleValidationError("Invalid refund approval amounts.")
+
+    existing = (
+        await db.execute(
+            select(BillingRefundApproval).where(
+                BillingRefundApproval.organization_id == organization_id,
+                BillingRefundApproval.idempotency_key == clean_idem,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        if (
+            existing.refund_scope != refund_scope
+            or existing.target_id != target_id
+            or existing.approved_amount != approved_amount
+        ):
+            raise RefundEligibilityError(
+                "Refund approval idempotency_key conflict with existing approval."
+            )
+        return existing
+
+    approval = BillingRefundApproval(
+        id=uuid.uuid4(),
+        organization_id=organization_id,
+        refund_scope=refund_scope,
+        target_id=target_id,
+        requested_amount=requested_amount,
+        approved_amount=approved_amount,
+        reason=clean_reason,
+        approved_by_user_id=verified_actor.user_id,
+        idempotency_key=clean_idem,
+        status="approved",
+    )
+    db.add(approval)
+    await db.flush()
+    await record_support_audit_log(
+        db,
+        organization_id=organization_id,
+        actor=verified_actor,
+        action="refund_approval_created",
+        decision="awaiting_external_execution",
+        target_type="refund_approval",
+        target_id=approval.id,
+        previous_state="pending_review",
+        resulting_state="approved",
+        reason=clean_reason,
+        idempotency_key=f"refund_approval:{clean_idem}",
+        reference_id=str(target_id),
+    )
+    await db.commit()
+    await db.refresh(approval)
+    return approval
+
+
+async def resolve_payment_dispute_by_support(
+    db: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    dispute_id: uuid.UUID,
+    outcome: Literal["won", "lost"],
+    actor_user_id: uuid.UUID,
+    reason: str,
+    idempotency_key: str,
+) -> BillingDispute:
+    """Resolve an open dispute with persisted support-operator auth and append-only audit."""
+    verified_actor = await verify_support_operator(db, actor_user_id)
+    clean_reason = _require_non_empty(reason, "reason")
+    clean_idem = _require_non_empty(idempotency_key, "idempotency_key")
+
+    existing = (
+        await db.execute(
+            select(BillingDispute)
+            .where(
+                BillingDispute.id == dispute_id,
+                BillingDispute.organization_id == organization_id,
+            )
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if existing is None:
+        raise BillingLifecycleTenantError("Dispute not found for organization.")
+    prev_status = existing.status
+
+    dispute = await resolve_payment_dispute(
+        db,
+        organization_id=organization_id,
+        dispute_id=dispute_id,
+        outcome=outcome,
+        commit=False,
+    )
+    if prev_status == "open":
+        await record_support_audit_log(
+            db,
+            organization_id=organization_id,
+            actor=verified_actor,
+            action="dispute_resolved",
+            decision="completed",
+            target_type="dispute",
+            target_id=dispute.id,
+            previous_state=prev_status,
+            resulting_state=dispute.status,
+            reason=clean_reason,
+            idempotency_key=f"dispute_resolve:{clean_idem}",
+            reference_id=dispute.provider_dispute_id,
+        )
+    await db.commit()
+    await db.refresh(dispute)
+    return dispute
 
 
 async def create_support_refund_approval(

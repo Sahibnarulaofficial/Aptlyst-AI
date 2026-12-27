@@ -74,12 +74,12 @@ jobs:
               engine.dispose()
           PY
 
-      - name: Migrate isolated database to Alembic head (d4e5f6a7b8c0) with downgrade/re-upgrade check
+      - name: Migrate isolated database to Alembic head (e5f6a7b8c9d1) with downgrade/re-upgrade check
         working-directory: apps/api
         run: |
-          python -m alembic upgrade d4e5f6a7b8c0
-          python -m alembic downgrade c3d4e5f6a7b9
-          python -m alembic upgrade d4e5f6a7b8c0
+          python -m alembic upgrade e5f6a7b8c9d1
+          python -m alembic downgrade d4e5f6a7b8c0
+          python -m alembic upgrade e5f6a7b8c9d1
           python -m alembic heads
 
       - name: Run Stage F.4.4 unit, schema, and PostgreSQL 16 concurrency tests
@@ -121,7 +121,8 @@ jobs:
             tests/test_postgres_stage_f63_commercial_policies.py \
             tests/test_stage_f64_razorpay_lifecycle_bridge.py \
             tests/test_postgres_stage_f64_razorpay_lifecycle_bridge.py \
-            tests/test_postgres_stage_f65_razorpay_e2e.py
+            tests/test_postgres_stage_f65_razorpay_e2e.py \
+            tests/test_postgres_stage_f66_support_operations.py
 
       - name: Upload Stage F.4.4 JUnit artifact
         if: always()
