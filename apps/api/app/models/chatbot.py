@@ -49,6 +49,13 @@ class Chatbot(Base):
     welcome_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     instructions: Mapped[str | None] = mapped_column(Text, nullable=True)
     primary_color: Mapped[str | None] = mapped_column(String(7), nullable=True, default="#3b82f6")
+    chat_bg_color: Mapped[str | None] = mapped_column(String(7), nullable=True, default="#F5F7EF")
+    header_bg_color: Mapped[str | None] = mapped_column(String(7), nullable=True, default="#FFFFFF")
+    assistant_bubble_color: Mapped[str | None] = mapped_column(String(7), nullable=True, default="#FFFFFF")
+    assistant_text_color: Mapped[str | None] = mapped_column(String(7), nullable=True, default="#1F261A")
+    visitor_bubble_color: Mapped[str | None] = mapped_column(String(7), nullable=True, default="#4A543D")
+    visitor_text_color: Mapped[str | None] = mapped_column(String(7), nullable=True, default="#F5F7EF")
+    accent_color: Mapped[str | None] = mapped_column(String(7), nullable=True, default="#4A543D")
     status: Mapped[ChatbotStatus] = mapped_column(
         Enum(ChatbotStatus, name="chatbot_status"),
         nullable=False,

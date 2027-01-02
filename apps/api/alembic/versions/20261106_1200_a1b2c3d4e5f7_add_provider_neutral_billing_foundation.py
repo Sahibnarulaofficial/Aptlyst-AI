@@ -94,7 +94,7 @@ def upgrade() -> None:
         sa.Column('event_type', sa.String(length=128), nullable=False),
         sa.Column(
             'status',
-            sa.Enum('pending', 'processed', 'failed', 'quarantined', name='webhook_processing_status', create_type=False),
+            postgresql.ENUM('pending', 'processed', 'failed', 'quarantined', name='webhook_processing_status', create_type=False),
             server_default='pending',
             nullable=False,
         ),
@@ -143,7 +143,7 @@ def upgrade() -> None:
         sa.Column('idempotency_key', sa.String(length=255), nullable=False),
         sa.Column(
             'status',
-            sa.Enum(
+            postgresql.ENUM(
                 'creating', 'recovery_required', 'open', 'payment_pending', 'complete', 'expired', 'failed',
                 name='checkout_attempt_status', create_type=False,
             ),
@@ -214,7 +214,7 @@ def upgrade() -> None:
         sa.Column('paid_at', sa.DateTime(timezone=True), nullable=True),
         sa.Column(
             'processing_status',
-            sa.Enum('pending', 'processed', 'ignored', 'failed', name='invoice_processing_status', create_type=False),
+            postgresql.ENUM('pending', 'processed', 'ignored', 'failed', name='invoice_processing_status', create_type=False),
             server_default='pending',
             nullable=False,
         ),
@@ -335,7 +335,7 @@ def upgrade() -> None:
         sa.Column('reason', sa.String(length=64), nullable=False),
         sa.Column(
             'status',
-            sa.Enum('pending_review', 'resolved_refunded', 'resolved_ignored', name='reconciliation_status', create_type=False),
+            postgresql.ENUM('pending_review', 'resolved_refunded', 'resolved_ignored', name='reconciliation_status', create_type=False),
             server_default='pending_review',
             nullable=False,
         ),

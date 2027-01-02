@@ -46,6 +46,18 @@ from app.models.payment import (  # noqa: F401
     CustomerProvisionStatus,
     PaymentReconciliation,
 )
+from app.models.knowledge import (  # noqa: F401
+    ChatbotKnowledgeBase,
+    KnowledgeBase,
+    KnowledgeChunk,
+    KnowledgeEmbedding,
+    KnowledgeFaqEntry,
+    KnowledgeIngestionEvent,
+    KnowledgeIngestionJob,
+    KnowledgeSource,
+    KnowledgeSourcePermission,
+    KnowledgeSourceVersion,
+)
 
 config = context.config
 config.set_main_option("sqlalchemy.url", settings.database_url)
